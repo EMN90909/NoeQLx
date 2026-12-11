@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+// Unified 4-Repo Stack Test: NoeQLx + Scurry + Rill + Spool compiled under LLVM AOT (-O3 --thinlto).
+import "../src/noqlx.noqeri"
+import "../../Rill/src/rill.noqeri"
+import "../../Spool/src/spool.noqeri"
+import "../../Tern/scurry/src/scurry.noqeri"
+
+function run_full_stack(): bool {
+    // 1. Rill runtime, TimerWheel, ZeroCopyBuf, CancellationToken & Arena
+    let slots: [u64; 64]
+    let rt: Runtime
+    runtimeInit(&rt, 4 as usize, 64 as usize, slice(&slots[0 as usize], 64 as usize), 64 as usize)
+    let rootTok: CancellationToken
+    cancellationTokenInit(&rootTok, 0 as *CancellationToken)
+    let reqTok: CancellationToken
+    cancellationTokenInit(&reqTok, &rootTok)
+    let arena: Arena
+    if !arenaInit(&arena, 8192 as usize) { return false }
+
+    // 2. Spool Engine + Tenant + TaskTracker + ShutdownCoordinator
+    let engine: SpoolEngine
+    if !spool_engine_init(&engine, 8 as usize, 50000 as u64) { return false }
+    let policy: TenantPolicy
+    if !spool_tenant_policy_init(&policy, 1 as u64) { return false }
+    if !spool_tenant_enable_http(&policy) || !spool_tenant_enable_postgres(&policy) { return false }
+    let tracker: TaskTracker
+    spool_tracker_init(&tracker, 16 as usize)
+
+    // 3. NoeQLx Pool (SQLite WAL with mmap + checkpoint guard + batch exec + parameterized query)
+    let opts: PoolOptions
+    pool_options_default(&opts)
+    let pool: Pool
+    if !pool_connect("sqlite:///tmp/noqlx_full_stack.db", &opts, &pool) { return false }
+    let batch_aff: i64 = pool_batch_exec(&pool, "DROP TABLE IF EXISTS events; CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, score INTEGER NOT NULL); INSERT INTO events (kind, score) VALUES ('boot', 100); INSERT INTO events (kind, score) VALUES ('ready', 200);")
+    if batch_aff < 0 as i64 { pool_close(&pool); return false }
+
+    // 4. Scurry HTTP App + Ctx Arena + Route Dispatch backed by Spool admit + NoeQLx query
+    let app: App
+    if !app_create(&app) { pool_close(&pool); return false }
+    if !app_get(&app, "/events/1", 77) { pool_close(&pool); return false }
+
+    if spool_scurry_admit_tracked(&tracker, &engine.workers, &engine.resources, &policy, 256 as u64, 1000 as i64) != 200 {
+        pool_close(&pool); return false
+    }
+
+    let ctx: Ctx
+    if !ctx_init(&ctx, 4096 as usize) { pool_close(&pool); return false }
+    ctx.method = "GET"
+    ctx.path = "/events/1"
+    ctx.accept = "application/nqonl"
+    if app_dispatch(&app, &ctx, 1000 as u64) != 77 { pool_close(&pool); return false }
+
+    let ro: PoolConn
+    if !pool_acquire_readonly(&pool, &ro) { pool_close(&pool); return false }
+    let q: Query
+    if !query(&ro, "SELECT id, kind, score FROM events WHERE id = $1", &q) { pool_release(&ro); pool_close(&pool); return false }
+    query_bind_i64(&q, 2 as i64)
+    let rs: ResultSet
+    if !query_fetch_one(&q, &rs) { pool_release(&ro); pool_close(&pool); return false }
+    let r0: Row
+    if !result_row(&rs, 0 as i32, &r0) { result_free(&rs); pool_release(&ro); pool_close(&pool); return false }
+    if row_get_int(&r0, 2 as i32) != 200 as i64 { result_free(&rs); pool_release(&ro); pool_close(&pool); return false }
+    let nqonl_out: string = result_to_nqonl(&rs)
+    if noqlx_str_eq(nqonl_out, "") { result_free(&rs); pool_release(&ro); pool_close(&pool); return false }
+    if !ctx_send_negotiated(&ctx, 200, "{\"ok\":true}", nqonl_out) {
+        result_free(&rs); pool_release(&ro); pool_close(&pool); return false
+    }
+    result_free(&rs)
+    pool_release(&ro)
+
+    if !spool_scurry_complete_tracked(&tracker, &engine.workers, &engine.resources, 256 as u64, true) {
+        pool_close(&pool); return false
+    }
+    ctx_reset(&ctx)
+    arenaReset(&arena)
+
+    // 5. 3-Phase Graceful Shutdown + WAL Checkpoint on exit
+    let coord: SpoolShutdownCoordinator
+    if !spool_shutdown_init(&coord) { pool_close(&pool); return false }
+    if !spool_shutdown_phase1_cancel_admit(&coord, &tracker, 1000 as i64) { pool_close(&pool); return false }
+    if !spool_shutdown_phase2_drain_tasks(&coord, &tracker) { pool_close(&pool); return false }
+    if !spool_shutdown_phase3_drain_resources(&coord, &tracker, &engine.loop, &engine.http, &engine.postgres, &engine.mcp, 1000 as i64) {
+        pool_close(&pool); return false
+    }
+    cancel(&rootTok)
+    app_shutdown(&app)
+    if !pool_ckpt_wal(&pool) { pool_close(&pool); return false }
+    pool_close(&pool)
+    return isCancelled(&reqTok) && app.server.cancelled && spool_shutdown_is_complete(&coord)
+}
+
+function main(): int {
+    if !run_full_stack() {
+        print("FULL_STACK_FAIL")
+        return 1
+    }
+    print("FULL_STACK_SPOOL_SCURRY_RILL_NOQLX_PASS")
+    return 0
+}
+
+let _rc: int = main()

@@ -24,7 +24,7 @@
 __attribute__((weak)) void rust_eh_personality(void) {}
 
 #define NOQLX_MAX_POOL_CONNS 32
-#define NOQLX_STMT_CACHE_SZ 32
+#define NOQLX_STMT_CACHE_SZ 64
 #define NOQLX_MAX_PARAMS 32
 #define NOQLX_MAX_PG_STMTS 64
 #define NOQLX_NOTIFY_SLOTS 16
@@ -93,12 +93,14 @@ typedef struct NoqlxConn {
     bool in_tx;
     volatile int cancel_flag;
     uint64_t deadline_ms;
+    uint64_t created_ms;
     uint64_t last_used_ms;
     uint64_t seq;
     pthread_mutex_t mu;
 
     /* SQLite state */
     sqlite3 *sq_db;
+    uint64_t sq_write_ops;
     SqliteCachedStmt sq_cache[NOQLX_STMT_CACHE_SZ];
 
     /* PostgreSQL wire state */
@@ -133,8 +135,11 @@ typedef struct NoqlxPool {
     uint32_t acquire_timeout_ms;
     uint32_t stmt_timeout_ms;
     uint32_t idle_timeout_ms;
+    uint32_t idle_check_threshold_ms;
+    uint32_t max_lifetime_ms;
     bool wal_mode;
     bool foreign_keys;
+    bool is_mem;
     bool closed;
     volatile int cancel_all;
 
@@ -143,6 +148,7 @@ typedef struct NoqlxPool {
     NoqlxConn *conns[NOQLX_MAX_POOL_CONNS];
     uint32_t conn_count;
     uint64_t total_queries;
+    uint64_t wal_checkpoints;
 } NoqlxPool;
 
 typedef struct {
@@ -733,6 +739,19 @@ static NoqlxCell *result_push_row_slots(NoqlxResult *r, int32_t cols) {
 
 /* -------------------- Pool Implementation -------------------- */
 
+static NoqlxResult *pg_exec_extended(NoqlxConn *c, const char *sql, size_t sql_len, NoqlxParam *params, int32_t nparams, bool want_rows);
+
+static void sqlite_maybe_checkpoint_passive(NoqlxConn *c) {
+    if (!c || c->driver != NOQLX_DRV_SQLITE || c->read_only || !c->sq_db) return;
+    if (!c->pool || c->pool->is_mem || !c->pool->wal_mode || c->in_tx) return;
+    if (c->sq_write_ops >= 1000) {
+        c->sq_write_ops = 0;
+        if (sqlite_exec_raw(c->sq_db, "PRAGMA wal_checkpoint(PASSIVE);") == 0) {
+            __sync_fetch_and_add(&c->pool->wal_checkpoints, 1);
+        }
+    }
+}
+
 size_t noqlx_nat_pool_connect(const char *uri, uint32_t min_conns, uint32_t max_conns,
                               uint32_t acquire_timeout_ms, uint32_t stmt_timeout_ms,
                               uint32_t idle_timeout_ms, int32_t wal_mode, int32_t foreign_keys) {
@@ -752,6 +771,8 @@ size_t noqlx_nat_pool_connect(const char *uri, uint32_t min_conns, uint32_t max_
     pool->acquire_timeout_ms = acquire_timeout_ms ? acquire_timeout_ms : 5000;
     pool->stmt_timeout_ms = stmt_timeout_ms ? stmt_timeout_ms : 30000;
     pool->idle_timeout_ms = idle_timeout_ms ? idle_timeout_ms : 60000;
+    pool->idle_check_threshold_ms = 5000;
+    pool->max_lifetime_ms = 1800000;
     pool->wal_mode = wal_mode != 0;
     pool->foreign_keys = foreign_keys != 0;
     pthread_mutex_init(&pool->mu, NULL);
@@ -762,13 +783,15 @@ size_t noqlx_nat_pool_connect(const char *uri, uint32_t min_conns, uint32_t max_
         if (strncmp(uri, "sqlite://", 9) == 0) path = uri + 9;
         snprintf(pool->sqlite_path, sizeof(pool->sqlite_path), "%s", path);
         bool is_mem = (strcmp(path, ":memory:") == 0 || strstr(path, "mode=memory") != NULL);
+        pool->is_mem = is_mem;
 
         /* Primary writer / shared memory connection */
         NoqlxConn *w = (NoqlxConn *)calloc(1, sizeof(NoqlxConn));
         w->pool = pool;
         w->driver = NOQLX_DRV_SQLITE;
         w->read_only = false;
-        w->last_used_ms = noqlx_zig_now_ms();
+        w->created_ms = noqlx_zig_now_ms();
+        w->last_used_ms = w->created_ms;
         pthread_mutex_init(&w->mu, NULL);
 
         int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX;
@@ -783,7 +806,7 @@ size_t noqlx_nat_pool_connect(const char *uri, uint32_t min_conns, uint32_t max_
         sqlite3_busy_timeout(w->sq_db, (int)(pool->stmt_timeout_ms < 5000 ? pool->stmt_timeout_ms : 5000));
         if (!is_mem && pool->wal_mode) sqlite_exec_raw(w->sq_db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
         if (pool->foreign_keys) sqlite_exec_raw(w->sq_db, "PRAGMA foreign_keys=ON;");
-        sqlite_exec_raw(w->sq_db, "PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;");
+        sqlite_exec_raw(w->sq_db, "PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF; PRAGMA mmap_size=67108864; PRAGMA cache_size=-16384; PRAGMA optimize=0x10002;");
         sqlite3_progress_handler(w->sq_db, 256, sqlite_progress_cb, w);
         pool->conns[pool->conn_count++] = w;
 
@@ -796,11 +819,12 @@ size_t noqlx_nat_pool_connect(const char *uri, uint32_t min_conns, uint32_t max_
                 r->pool = pool;
                 r->driver = NOQLX_DRV_SQLITE;
                 r->read_only = true;
-                r->last_used_ms = noqlx_zig_now_ms();
+                r->created_ms = noqlx_zig_now_ms();
+                r->last_used_ms = r->created_ms;
                 pthread_mutex_init(&r->mu, NULL);
                 if (sqlite3_open_v2(path, &r->sq_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX, NULL) == SQLITE_OK) {
                     sqlite3_busy_timeout(r->sq_db, 5000);
-                    sqlite_exec_raw(r->sq_db, "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;");
+                    sqlite_exec_raw(r->sq_db, "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864; PRAGMA cache_size=-16384;");
                     sqlite3_progress_handler(r->sq_db, 256, sqlite_progress_cb, r);
                     pool->conns[pool->conn_count++] = r;
                 } else {
@@ -824,7 +848,8 @@ size_t noqlx_nat_pool_connect(const char *uri, uint32_t min_conns, uint32_t max_
             snprintf(c->pg_pass, sizeof(c->pg_pass), "%s", pool->pg_pass);
             snprintf(c->pg_db, sizeof(c->pg_db), "%s", pool->pg_db);
             c->pg_tx_status = 'I';
-            c->last_used_ms = noqlx_zig_now_ms();
+            c->created_ms = noqlx_zig_now_ms();
+            c->last_used_ms = c->created_ms;
             pthread_mutex_init(&c->mu, NULL);
             c->pg_fd = tcp_connect_timeout(c->pg_host, c->pg_port, pool->acquire_timeout_ms);
             if (c->pg_fd < 0 || pg_handshake(c, pool->acquire_timeout_ms) < 0) {
@@ -866,6 +891,29 @@ void noqlx_nat_pool_close(size_t pool_h) {
     pool->closed = true;
     pool->cancel_all = 1;
     pthread_cond_broadcast(&pool->cv);
+
+    if (pool->driver == NOQLX_DRV_SQLITE && !pool->is_mem) {
+        /* Close read-only connections first so TRUNCATE checkpoint can reclaim the WAL */
+        for (uint32_t i = 0; i < pool->conn_count; i++) {
+            if (pool->conns[i] && pool->conns[i]->read_only) {
+                free_conn(pool->conns[i]);
+                pool->conns[i] = NULL;
+            }
+        }
+        for (uint32_t i = 0; i < pool->conn_count; i++) {
+            NoqlxConn *w = pool->conns[i];
+            if (w && !w->read_only && w->sq_db) {
+                if (pool->wal_mode) {
+                    if (sqlite_exec_raw(w->sq_db, "PRAGMA wal_checkpoint(TRUNCATE);") == 0) {
+                        __sync_fetch_and_add(&pool->wal_checkpoints, 1);
+                    }
+                }
+                sqlite_exec_raw(w->sq_db, "PRAGMA optimize;");
+                break;
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < pool->conn_count; i++) {
         free_conn(pool->conns[i]);
         pool->conns[i] = NULL;
@@ -875,6 +923,20 @@ void noqlx_nat_pool_close(size_t pool_h) {
     pthread_cond_destroy(&pool->cv);
     pthread_mutex_destroy(&pool->mu);
     free(pool);
+}
+
+void noqlx_nat_pool_set_lifecycle(size_t pool_h, uint32_t idle_check_threshold_ms, uint32_t max_lifetime_ms) {
+    NoqlxPool *pool = (NoqlxPool *)pool_h;
+    if (!pool) return;
+    pthread_mutex_lock(&pool->mu);
+    pool->idle_check_threshold_ms = idle_check_threshold_ms;
+    pool->max_lifetime_ms = max_lifetime_ms;
+    pthread_mutex_unlock(&pool->mu);
+}
+
+uint64_t noqlx_nat_pool_wal_checkpoints(size_t pool_h) {
+    NoqlxPool *p = (NoqlxPool *)pool_h;
+    return p ? p->wal_checkpoints : 0;
 }
 
 int32_t noqlx_nat_pool_driver(size_t pool_h) {
@@ -923,6 +985,49 @@ void noqlx_nat_pool_cancel_all(size_t pool_h) {
     pthread_mutex_unlock(&p->mu);
 }
 
+static NoqlxConn *pg_validate_or_recycle(NoqlxPool *pool, NoqlxConn *c) {
+    if (!c || c->driver != NOQLX_DRV_POSTGRES) return c;
+    uint64_t now = noqlx_zig_now_ms();
+    bool expired = (c->pg_fd < 0) ||
+                   (pool->max_lifetime_ms > 0 && noqlx_zig_deadline_expired(c->created_ms, now, pool->max_lifetime_ms) != 0);
+    bool need_ping = (!expired && (pool->idle_check_threshold_ms == 0 ||
+                                   (now >= c->last_used_ms && (now - c->last_used_ms) >= (uint64_t)pool->idle_check_threshold_ms)));
+    if (need_ping) {
+        NoqlxResult *ping_res = pg_exec_extended(c, "SELECT 1", 8, NULL, 0, false);
+        if (ping_res) {
+            noqlx_nat_result_free((size_t)ping_res);
+            c->last_used_ms = noqlx_zig_now_ms();
+        } else {
+            expired = true;
+        }
+    }
+    if (expired) {
+        for (size_t si = 0; si < c->pg_stmt_count; si++) {
+            free(c->pg_stmts[si].sql);
+            c->pg_stmts[si].sql = NULL;
+        }
+        c->pg_stmt_count = 0;
+        if (c->pg_fd >= 0) {
+            uint8_t term[5] = { 'X', 0, 0, 0, 4 };
+            send(c->pg_fd, term, 5, MSG_NOSIGNAL);
+            close(c->pg_fd);
+            c->pg_fd = -1;
+        }
+        c->pg_tx_status = 'I';
+        c->in_tx = false;
+        c->pg_fd = tcp_connect_timeout(c->pg_host, c->pg_port, pool->acquire_timeout_ms);
+        if (c->pg_fd < 0 || pg_handshake(c, pool->acquire_timeout_ms) < 0) {
+            if (c->pg_fd >= 0) { close(c->pg_fd); c->pg_fd = -1; }
+            noqlx_nat_conn_release((size_t)c);
+            return NULL;
+        }
+        uint64_t rnow = noqlx_zig_now_ms();
+        c->created_ms = rnow;
+        c->last_used_ms = rnow;
+    }
+    return c;
+}
+
 static NoqlxConn *acquire_internal(NoqlxPool *pool, bool prefer_writer) {
     if (!pool || pool->closed) {
         set_err(NOQLX_ERR_CONNECTION_CLOSED, 0, "08003", "pool closed");
@@ -952,7 +1057,7 @@ static NoqlxConn *acquire_internal(NoqlxPool *pool, bool prefer_writer) {
                     c->busy = true;
                     c->cancel_flag = 0;
                     pthread_mutex_unlock(&pool->mu);
-                    return c;
+                    return pg_validate_or_recycle(pool, c);
                 }
             }
         }
@@ -963,7 +1068,7 @@ static NoqlxConn *acquire_internal(NoqlxPool *pool, bool prefer_writer) {
             c->busy = true;
             c->cancel_flag = 0;
             pthread_mutex_unlock(&pool->mu);
-            return c;
+            return pg_validate_or_recycle(pool, c);
         }
         /* Dynamically scale PostgreSQL connections up to max_conns */
         if (pool->conn_count < pool->max_conns && pool->driver == NOQLX_DRV_POSTGRES) {
@@ -976,6 +1081,8 @@ static NoqlxConn *acquire_internal(NoqlxPool *pool, bool prefer_writer) {
             snprintf(c->pg_pass, sizeof(c->pg_pass), "%s", pool->pg_pass);
             snprintf(c->pg_db, sizeof(c->pg_db), "%s", pool->pg_db);
             c->pg_tx_status = 'I';
+            c->created_ms = noqlx_zig_now_ms();
+            c->last_used_ms = c->created_ms;
             c->busy = true;
             pthread_mutex_init(&c->mu, NULL);
             pool->conns[pool->conn_count++] = c;
@@ -983,9 +1090,12 @@ static NoqlxConn *acquire_internal(NoqlxPool *pool, bool prefer_writer) {
 
             c->pg_fd = tcp_connect_timeout(c->pg_host, c->pg_port, pool->acquire_timeout_ms);
             if (c->pg_fd < 0 || pg_handshake(c, pool->acquire_timeout_ms) < 0) {
+                if (c->pg_fd >= 0) { close(c->pg_fd); c->pg_fd = -1; }
                 noqlx_nat_conn_release((size_t)c);
                 return NULL;
             }
+            c->created_ms = noqlx_zig_now_ms();
+            c->last_used_ms = c->created_ms;
             return c;
         }
         int wrc = pthread_cond_timedwait(&pool->cv, &pool->mu, &abs_dl);
@@ -1039,6 +1149,11 @@ size_t noqlx_nat_conn_raw_handle(size_t conn_h) {
     return c->driver == NOQLX_DRV_SQLITE ? (size_t)c->sq_db : (size_t)(intptr_t)c->pg_fd;
 }
 
+uint64_t noqlx_nat_conn_created_ms(size_t conn_h) {
+    NoqlxConn *c = (NoqlxConn *)conn_h;
+    return c ? c->created_ms : 0;
+}
+
 int32_t noqlx_nat_conn_cancel(size_t conn_h) {
     NoqlxConn *c = (NoqlxConn *)conn_h;
     if (!c) return 0;
@@ -1069,6 +1184,23 @@ int32_t noqlx_nat_pool_health_check(size_t pool_h) {
     int32_t ok = noqlx_nat_conn_exec_simple(ch, "SELECT 1");
     noqlx_nat_conn_release(ch);
     return ok ? 1 : 0;
+}
+
+int32_t noqlx_nat_pool_ckpt_wal(size_t pool_h) {
+    clear_err();
+    NoqlxPool *pool = (NoqlxPool *)pool_h;
+    if (!pool || pool->closed) return 0;
+    if (pool->driver != NOQLX_DRV_SQLITE || pool->is_mem || !pool->wal_mode) return 1;
+    NoqlxConn *w = acquire_internal(pool, true);
+    if (!w) return 0;
+    int32_t ok = 0;
+    if (w->sq_db && sqlite_exec_raw(w->sq_db, "PRAGMA wal_checkpoint(TRUNCATE);") == 0) {
+        w->sq_write_ops = 0;
+        __sync_fetch_and_add(&pool->wal_checkpoints, 1);
+        ok = 1;
+    }
+    noqlx_nat_conn_release((size_t)w);
+    return ok;
 }
 
 /* -------------------- PostgreSQL Extended Query Execution -------------------- */
@@ -1231,6 +1363,7 @@ static NoqlxResult *pg_exec_extended(NoqlxConn *c, const char *sql, size_t sql_l
             }
         } else if (mtype == 'C') {
             /* CommandComplete tag e.g. "INSERT 0 1", "UPDATE 3" */
+            rx[plen < sizeof(rx) ? plen : sizeof(rx) - 1] = '\0';
             const char *tag = (const char *)rx;
             const char *last_sp = strrchr(tag, ' ');
             if (last_sp) res->rows_affected += strtoll(last_sp + 1, NULL, 10);
@@ -1336,10 +1469,363 @@ static NoqlxResult *sqlite_exec_query(NoqlxConn *c, const char *sql, size_t sql_
         }
     }
 
+    bool is_ro = (sqlite3_stmt_readonly(stmt) != 0);
     c->deadline_ms = 0;
     sqlite3_reset(stmt);
     if (c->pool) __sync_fetch_and_add(&c->pool->total_queries, 1);
+    if (!is_ro && !c->read_only) {
+        c->sq_write_ops++;
+        sqlite_maybe_checkpoint_passive(c);
+    }
     return res;
+}
+
+/* -------------------- Batch Execution & Pipelining -------------------- */
+
+static bool next_sql_stmt(const char **cursor, const char *end, const char **stmt_out, size_t *len_out) {
+    const char *p = *cursor;
+    while (p < end) {
+        for (;;) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ';')) p++;
+            if (p + 1 < end && p[0] == '-' && p[1] == '-') {
+                p += 2;
+                while (p < end && *p != '\n') p++;
+                continue;
+            }
+            if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+                p += 2;
+                while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
+                p = (p + 1 < end) ? (p + 2) : end;
+                continue;
+            }
+            break;
+        }
+        if (p >= end) {
+            *cursor = end;
+            return false;
+        }
+        const char *start = p;
+        bool in_sq = false, in_dq = false, in_line = false, in_blk = false;
+        const char *stmt_end = end;
+        while (p < end) {
+            char c = *p;
+            if (in_line) {
+                if (c == '\n') in_line = false;
+                p++;
+                continue;
+            }
+            if (in_blk) {
+                if (c == '*' && p + 1 < end && p[1] == '/') {
+                    in_blk = false;
+                    p += 2;
+                    continue;
+                }
+                p++;
+                continue;
+            }
+            if (in_sq) {
+                if (c == '\'') {
+                    if (p + 1 < end && p[1] == '\'') { p += 2; continue; }
+                    in_sq = false;
+                }
+                p++;
+                continue;
+            }
+            if (in_dq) {
+                if (c == '"') {
+                    if (p + 1 < end && p[1] == '"') { p += 2; continue; }
+                    in_dq = false;
+                }
+                p++;
+                continue;
+            }
+            if (c == '\'') { in_sq = true; p++; }
+            else if (c == '"') { in_dq = true; p++; }
+            else if (c == '-' && p + 1 < end && p[1] == '-') { in_line = true; p += 2; }
+            else if (c == '/' && p + 1 < end && p[1] == '*') { in_blk = true; p += 2; }
+            else if (c == ';') {
+                stmt_end = p;
+                p++;
+                break;
+            } else {
+                p++;
+            }
+        }
+        *cursor = p;
+        while (stmt_end > start && (stmt_end[-1] == ' ' || stmt_end[-1] == '\t' || stmt_end[-1] == '\r' || stmt_end[-1] == '\n')) {
+            stmt_end--;
+        }
+        if (stmt_end > start) {
+            *stmt_out = start;
+            *len_out = (size_t)(stmt_end - start);
+            return true;
+        }
+    }
+    *cursor = end;
+    return false;
+}
+
+static int ensure_pipe_cap(uint8_t **buf, size_t *cap, bool *is_heap, size_t need) {
+    if (need <= *cap) return 0;
+    size_t ncap = *cap * 2;
+    while (ncap < need) ncap *= 2;
+    uint8_t *nb = NULL;
+    if (*is_heap) {
+        nb = (uint8_t *)realloc(*buf, ncap);
+    } else {
+        nb = (uint8_t *)malloc(ncap);
+        if (nb) memcpy(nb, *buf, *cap);
+    }
+    if (!nb) return -1;
+    *buf = nb;
+    *cap = ncap;
+    *is_heap = true;
+    return 0;
+}
+
+int64_t noqlx_nat_pool_batch_exec(size_t pool_h, const char *sql) {
+    clear_err();
+    NoqlxPool *pool = (NoqlxPool *)pool_h;
+    if (!pool || !sql) return -1;
+    size_t slen = strlen(sql);
+    if (noqlx_rs_count_params((const uint8_t *)sql, slen) == -2) {
+        set_err(NOQLX_ERR_UNSAFE_QUERY, 0, "42601", "unsafe string interpolation in SQL");
+        return -1;
+    }
+
+    const char *cur = sql;
+    const char *end = sql + slen;
+    const char *sp = NULL;
+    size_t stmt_len = 0;
+    if (!next_sql_stmt(&cur, end, &sp, &stmt_len)) {
+        return 0;
+    }
+
+    NoqlxConn *c = acquire_internal(pool, true);
+    if (!c) return -1;
+
+    /* Reset cursor to start of SQL */
+    cur = sql;
+    uint32_t tout = pool->stmt_timeout_ms;
+
+    if (c->driver == NOQLX_DRV_SQLITE) {
+        bool started_tx = false;
+        if (!c->in_tx) {
+            if (sqlite_exec_raw(c->sq_db, "BEGIN IMMEDIATE") < 0) {
+                noqlx_nat_conn_release((size_t)c);
+                return -1;
+            }
+            started_tx = true;
+        }
+        c->cancel_flag = 0;
+        c->deadline_ms = tout > 0 ? (noqlx_zig_now_ms() + tout) : 0;
+        int64_t changes_before = (int64_t)sqlite3_total_changes(c->sq_db);
+        uint64_t stmt_count = 0;
+
+        char stack_sql[4096];
+        while (next_sql_stmt(&cur, end, &sp, &stmt_len)) {
+            char *heap_sql = NULL;
+            const char *use_sql = stack_sql;
+            if (stmt_len < sizeof(stack_sql)) {
+                memcpy(stack_sql, sp, stmt_len);
+                stack_sql[stmt_len] = '\0';
+            } else {
+                heap_sql = (char *)malloc(stmt_len + 1);
+                if (!heap_sql) {
+                    c->deadline_ms = 0;
+                    if (started_tx) sqlite_exec_raw(c->sq_db, "ROLLBACK");
+                    noqlx_nat_conn_release((size_t)c);
+                    return -1;
+                }
+                memcpy(heap_sql, sp, stmt_len);
+                heap_sql[stmt_len] = '\0';
+                use_sql = heap_sql;
+            }
+
+            sqlite3_stmt *stmt = sqlite_get_or_prepare(c, use_sql, stmt_len);
+            free(heap_sql);
+            if (!stmt) {
+                c->deadline_ms = 0;
+                if (started_tx) sqlite_exec_raw(c->sq_db, "ROLLBACK");
+                noqlx_nat_conn_release((size_t)c);
+                return -1;
+            }
+
+            int rc;
+            while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {}
+            if (rc != SQLITE_DONE) {
+                if (c->cancel_flag == 2) {
+                    set_err(NOQLX_ERR_TIMEOUT, SQLITE_INTERRUPT, "57014", "statement_timeout exceeded");
+                } else {
+                    set_err(classify_sqlite_err(c->sq_db), sqlite3_extended_errcode(c->sq_db), "HY000", sqlite3_errmsg(c->sq_db));
+                }
+                sqlite3_reset(stmt);
+                c->deadline_ms = 0;
+                if (started_tx) sqlite_exec_raw(c->sq_db, "ROLLBACK");
+                noqlx_nat_conn_release((size_t)c);
+                return -1;
+            }
+            bool is_ro = (sqlite3_stmt_readonly(stmt) != 0);
+            sqlite3_reset(stmt);
+            if (!is_ro && !c->read_only) c->sq_write_ops++;
+            stmt_count++;
+        }
+
+        c->deadline_ms = 0;
+        if (started_tx) {
+            if (sqlite_exec_raw(c->sq_db, "COMMIT") < 0) {
+                sqlite_exec_raw(c->sq_db, "ROLLBACK");
+                noqlx_nat_conn_release((size_t)c);
+                return -1;
+            }
+        }
+        int64_t total_affected = (int64_t)sqlite3_total_changes(c->sq_db) - changes_before;
+        if (stmt_count > 0) __sync_fetch_and_add(&pool->total_queries, stmt_count);
+        sqlite_maybe_checkpoint_passive(c);
+        noqlx_nat_conn_release((size_t)c);
+        return total_affected;
+    }
+
+    /* PostgreSQL: coalesce all statements into a single pipelined TCP send/flush */
+    uint8_t stack_out[32768];
+    uint8_t *out = stack_out;
+    size_t out_cap = sizeof(stack_out);
+    bool is_heap = false;
+    size_t wp = 0;
+    uint64_t stmt_count = 0;
+    char stack_sql[4096];
+
+    while (next_sql_stmt(&cur, end, &sp, &stmt_len)) {
+        char *heap_sql = NULL;
+        const char *use_sql = stack_sql;
+        if (stmt_len < sizeof(stack_sql)) {
+            memcpy(stack_sql, sp, stmt_len);
+            stack_sql[stmt_len] = '\0';
+        } else {
+            heap_sql = (char *)malloc(stmt_len + 1);
+            if (!heap_sql) {
+                if (is_heap) free(out);
+                noqlx_nat_conn_release((size_t)c);
+                return -1;
+            }
+            memcpy(heap_sql, sp, stmt_len);
+            heap_sql[stmt_len] = '\0';
+            use_sql = heap_sql;
+        }
+
+        uint64_t h = noqlx_rs_fnv1a64((const uint8_t *)use_sql, stmt_len);
+        char stmt_name[24] = "";
+        bool need_parse = true;
+        for (size_t i = 0; i < c->pg_stmt_count; i++) {
+            if (c->pg_stmts[i].hash == h && strcmp(c->pg_stmts[i].sql, use_sql) == 0) {
+                snprintf(stmt_name, sizeof(stmt_name), "%s", c->pg_stmts[i].name);
+                need_parse = false;
+                break;
+            }
+        }
+        if (need_parse) {
+            snprintf(stmt_name, sizeof(stmt_name), "s%llx", (unsigned long long)(h & 0xffffffffULL));
+            if (c->pg_stmt_count < NOQLX_MAX_PG_STMTS) {
+                PgCachedStmt *ps = &c->pg_stmts[c->pg_stmt_count++];
+                ps->hash = h;
+                snprintf(ps->name, sizeof(ps->name), "%s", stmt_name);
+                ps->sql = strdup(use_sql);
+            }
+        }
+
+        size_t sname_len = strlen(stmt_name);
+        size_t parse_sz = need_parse ? (1 + 4 + (sname_len + 1) + (stmt_len + 1) + 2) : 0;
+        size_t bind_sz = 1 + 4 + 1 + (sname_len + 1) + 2 + 2 + 2;
+        size_t exec_sz = 1 + 9;
+        if (ensure_pipe_cap(&out, &out_cap, &is_heap, wp + parse_sz + bind_sz + exec_sz + 8) < 0) {
+            free(heap_sql);
+            if (is_heap) free(out);
+            set_err(NOQLX_ERR_PROTOCOL, 0, "53200", "PG pipeline OOM");
+            noqlx_nat_conn_release((size_t)c);
+            return -1;
+        }
+
+        if (need_parse) {
+            uint32_t plen = (uint32_t)(4 + (sname_len + 1) + (stmt_len + 1) + 2);
+            out[wp++] = 'P';
+            noqlx_rs_be32_write(out + wp, plen); wp += 4;
+            memcpy(out + wp, stmt_name, sname_len + 1); wp += sname_len + 1;
+            memcpy(out + wp, use_sql, stmt_len + 1); wp += stmt_len + 1;
+            out[wp++] = 0; out[wp++] = 0;
+        }
+        free(heap_sql);
+
+        /* Bind unnamed portal */
+        uint32_t blen = (uint32_t)(4 + 1 + (sname_len + 1) + 2 + 2 + 2);
+        out[wp++] = 'B';
+        noqlx_rs_be32_write(out + wp, blen); wp += 4;
+        out[wp++] = 0; /* portal "" */
+        memcpy(out + wp, stmt_name, sname_len + 1); wp += sname_len + 1;
+        out[wp++] = 0; out[wp++] = 0; /* 0 param formats */
+        out[wp++] = 0; out[wp++] = 0; /* 0 params */
+        out[wp++] = 0; out[wp++] = 0; /* 0 result formats */
+
+        /* Execute unnamed portal */
+        out[wp++] = 'E';
+        noqlx_rs_be32_write(out + wp, 9); wp += 4;
+        out[wp++] = 0;
+        noqlx_rs_be32_write(out + wp, 0); wp += 4;
+
+        stmt_count++;
+    }
+
+    if (ensure_pipe_cap(&out, &out_cap, &is_heap, wp + 5) < 0) {
+        if (is_heap) free(out);
+        set_err(NOQLX_ERR_PROTOCOL, 0, "53200", "PG pipeline OOM");
+        noqlx_nat_conn_release((size_t)c);
+        return -1;
+    }
+    /* Single Sync at end of pipelined batch */
+    out[wp++] = 'S';
+    noqlx_rs_be32_write(out + wp, 4); wp += 4;
+
+    int send_rc = net_send_all(c->pg_fd, out, wp, tout);
+    if (is_heap) free(out);
+    if (send_rc < 0) {
+        noqlx_nat_conn_release((size_t)c);
+        return -1;
+    }
+
+    int64_t total_affected = 0;
+    bool had_error = false;
+    uint8_t rx[32768];
+    for (;;) {
+        uint8_t mtype = 0;
+        uint32_t plen = 0;
+        if (pg_read_msg(c, &mtype, rx, sizeof(rx), &plen, tout) < 0) {
+            noqlx_nat_conn_release((size_t)c);
+            return -1;
+        }
+        if (mtype == '1' || mtype == '2' || mtype == 'n' || mtype == 'S' || mtype == 'N' || mtype == 'T' || mtype == 'D' || mtype == 'I') {
+            continue;
+        } else if (mtype == 'A') {
+            pg_record_notify(c, rx, plen);
+        } else if (mtype == 'C') {
+            rx[plen < sizeof(rx) ? plen : sizeof(rx) - 1] = '\0';
+            const char *tag = (const char *)rx;
+            const char *last_sp = strrchr(tag, ' ');
+            if (last_sp) total_affected += strtoll(last_sp + 1, NULL, 10);
+        } else if (mtype == 'E') {
+            pg_handle_error_payload(rx, plen);
+            had_error = true;
+        } else if (mtype == 'Z' && plen >= 1) {
+            c->pg_tx_status = (char)rx[0];
+            break;
+        }
+    }
+
+    if (had_error) {
+        noqlx_nat_conn_release((size_t)c);
+        return -1;
+    }
+    if (stmt_count > 0) __sync_fetch_and_add(&pool->total_queries, stmt_count);
+    noqlx_nat_conn_release((size_t)c);
+    return total_affected;
 }
 
 /* -------------------- Public Query, Tx & Result API -------------------- */
@@ -1393,6 +1879,9 @@ int32_t noqlx_nat_tx_commit(size_t conn_h) {
     if (!c || !c->in_tx) return 0;
     int32_t ok = noqlx_nat_conn_exec_simple(conn_h, "COMMIT");
     c->in_tx = false;
+    if (ok && c->driver == NOQLX_DRV_SQLITE) {
+        sqlite_maybe_checkpoint_passive(c);
+    }
     return ok;
 }
 

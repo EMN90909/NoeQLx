@@ -386,6 +386,12 @@ function test_pg(uri: string): int {
     if !pg_cancel_query(c.handle) { pool_release(&c); pool_close(&p); return 14 }
 
     pool_release(&c)
+
+    // Pipelined PG batch exec (single TCP send/flush of P+B+E... + S)
+    if pool_batch_exec(&p, "BEGIN; SELECT id, email, score FROM users WHERE id = 1; COMMIT") < 0 as i64 {
+        pool_close(&p); return 15
+    }
+
     pool_close(&p)
     return 0
 }
@@ -417,6 +423,20 @@ let _rc: int = main()
   assert(pgScram.metrics.scramOk && pgScram.metrics.cancels === 1 && pgScram.metrics.parses < pgScram.metrics.executes, JSON.stringify(pgScram.metrics));
   pgMd5.server.close();
   pgScram.server.close();
+
+  if (!fs.existsSync(SCURRY_ROOT)) {
+    console.log(JSON.stringify({
+      pg_v3_wire_e2e: {
+        md5_auth_passed: pgMd5.metrics.md5Ok,
+        scram_sha256_auth_passed: pgScram.metrics.scramOk,
+        stmt_cache_hits_saved_parse: (pgMd5.metrics.executes > pgMd5.metrics.parses) && (pgScram.metrics.executes > pgScram.metrics.parses),
+        cancel_requests_received: pgMd5.metrics.cancels + pgScram.metrics.cancels,
+      },
+      scurry_plus_noqlx_parity: "skipped (../Tern/scurry not present)",
+    }, null, 2));
+    fs.rmSync(TMP, { recursive: true, force: true });
+    return;
+  }
 
   // 2. Phase 3 & 4: Build Scurry + NoeQLx + Rill Concurrent HTTP CRUD Binary
   const srvSrc = path.join(TMP, "scurry_noqlx_srv.noqeri");

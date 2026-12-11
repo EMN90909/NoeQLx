@@ -171,3 +171,10 @@ export function pool_exec_simple(p: *Pool, sql: string): i64 {
     if p == null || p.handle == 0 as usize { return -1 as i64 }
     return noqlx_nat_pool_exec_simple(p.handle, sql)
 }
+
+export function pool_batch_exec(p: *Pool, sql: string): i64 {
+    if p == null || p.handle == 0 as usize { return -1 as i64 }
+    let rc: i64 = noqlx_nat_pool_batch_exec(p.handle, sql)
+    if rc < 0 as i64 { db_capture_last_error(&p.last_err) }
+    return rc
+}

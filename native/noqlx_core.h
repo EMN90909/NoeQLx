@@ -52,6 +52,9 @@ int32_t  noqlx_nat_pool_idle_conns(size_t pool_h);
 uint64_t noqlx_nat_pool_total_queries(size_t pool_h);
 void     noqlx_nat_pool_cancel_all(size_t pool_h);
 int32_t  noqlx_nat_pool_health_check(size_t pool_h);
+void     noqlx_nat_pool_set_lifecycle(size_t pool_h, uint32_t idle_check_threshold_ms, uint32_t max_lifetime_ms);
+int32_t  noqlx_nat_pool_ckpt_wal(size_t pool_h);
+uint64_t noqlx_nat_pool_wal_checkpoints(size_t pool_h);
 
 /* Connection acquire/release */
 size_t   noqlx_nat_pool_acquire(size_t pool_h);
@@ -61,6 +64,7 @@ int32_t  noqlx_nat_conn_driver(size_t conn_h);
 int32_t  noqlx_nat_conn_in_tx(size_t conn_h);
 int32_t  noqlx_nat_conn_cancel(size_t conn_h);
 size_t   noqlx_nat_conn_raw_handle(size_t conn_h);
+uint64_t noqlx_nat_conn_created_ms(size_t conn_h);
 
 /* Transaction & Savepoints */
 int32_t  noqlx_nat_tx_begin(size_t conn_h);
@@ -83,6 +87,7 @@ void     noqlx_nat_query_free(size_t q_h);
 
 /* Convenience pooled one-shot (acquires conn -> binds/execs -> releases) */
 int64_t  noqlx_nat_pool_exec_simple(size_t pool_h, const char *sql);
+int64_t  noqlx_nat_pool_batch_exec(size_t pool_h, const char *sql);
 int32_t  noqlx_nat_conn_exec_simple(size_t conn_h, const char *sql);
 
 /* PostgreSQL LISTEN / NOTIFY */

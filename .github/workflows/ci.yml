@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: MIT
+name: NoeQLx CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-warnings-zero:
+    name: Native C11 & Rust no_std (warnings=0)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout NoeQLx
+        uses: actions/checkout@v4
+
+      - name: Install C toolchains & SQLite headers
+        run: sudo apt-get update && sudo apt-get install -y gcc clang libsqlite3-dev
+
+      - name: Compile C11 native core with -Wall -Wextra -Werror (gcc & clang)
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -O3 -Wall -Wextra -Werror -c native/noqlx_core.c -o /tmp/noqlx_core_gcc.o
+          gcc -std=c11 -O3 -Wall -Wextra -Werror -c native/noqlx_zig_compat.c -o /tmp/noqlx_zig_gcc.o
+          clang -std=c11 -O3 -Wall -Wextra -Werror -c native/noqlx_core.c -o /tmp/noqlx_core_clang.o
+          clang -std=c11 -O3 -Wall -Wextra -Werror -c native/noqlx_zig_compat.c -o /tmp/noqlx_zig_clang.o
+          rm -f /tmp/noqlx_*.o
+
+      - name: Compile Rust #![no_std] staticlib with warnings=0 (cargo & rustc)
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo build --release --manifest-path native/noqlx_rs/Cargo.toml
+          rustc --edition 2021 --crate-type staticlib -C opt-level=3 -C panic=abort -D warnings native/noqlx_rs/src/noqlx_rs.rs -o /tmp/libnoqlx_rs.a
+          rm -f /tmp/libnoqlx_rs.a
+
+  noqeri-backends-and-e2e:
+    name: Noqeri Release (${{ matrix.cc }}) + C/LLVM Backends + E2E
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: clang
+            cxx: clang++
+          - cc: gcc
+            cxx: g++
+    steps:
+      - name: Checkout NoeQLx
+        uses: actions/checkout@v4
+        with:
+          path: NoeQLx
+
+      - name: Checkout Noqeri compiler
+        uses: actions/checkout@v4
+        with:
+          repository: EMN90909/Noqeri
+          path: Noqeri
+
+      - name: Checkout Rill & Noqeri package dependencies
+        uses: actions/checkout@v4
+        with:
+          repository: EMN90909/Rill
+          path: Rill
+
+      - name: Checkout noqeri-sqlite
+        uses: actions/checkout@v4
+        with:
+          repository: EMN90909/noqeri-sqlite
+          path: noqeri-sqlite
+
+      - name: Checkout noqeri-net
+        uses: actions/checkout@v4
+        with:
+          repository: EMN90909/noqeri-net
+          path: noqeri-net
+
+      - name: Checkout noqeri-json
+        uses: actions/checkout@v4
+        with:
+          repository: EMN90909/noqeri-json
+          path: noqeri-json
+
+      - name: Checkout Tern (Scurry cross-repo E2E)
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: EMN90909/Tern
+          path: Tern
+
+      - name: Checkout Spool (4-repo unified stack)
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: EMN90909/Spool
+          path: Spool
+
+      - name: Install build & runtime dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            cmake ninja-build gcc g++ clang lld \
+            libsqlite3-dev libmicrohttpd-dev libcurl4-openssl-dev pkg-config
+
+      - name: Build Noqeri compiler (Release, ${{ matrix.cc }})
+        run: |
+          set -euo pipefail
+          cmake -S Noqeri -B Noqeri/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DBUILD_TESTING=OFF
+          cmake --build Noqeri/build --target noqeri --parallel 4
+
+      - name: Run noqeri check & unit tests (interpreter, C -O3, LLVM -O3 --thinlto)
+        working-directory: NoeQLx
+        run: |
+          set -euo pipefail
+          NOQERI="$GITHUB_WORKSPACE/Noqeri/build/noqeri"
+
+          "$NOQERI" check src/noqlx.noqeri
+          "$NOQERI" check tests/noqlx_test.noqeri
+
+          "$NOQERI" run tests/noqlx_test.noqeri | tee /tmp/noqlx_interp.out
+          grep -qx "NOQLX_UNIT_PASS" /tmp/noqlx_interp.out
+
+          mkdir -p build
+          "$NOQERI" build-exe tests/noqlx_test.noqeri build/noqlx_test_c --backend=c -O3
+          ./build/noqlx_test_c | tee /tmp/noqlx_c.out
+          grep -qx "NOQLX_UNIT_PASS" /tmp/noqlx_c.out
+
+          "$NOQERI" build-exe tests/noqlx_test.noqeri build/noqlx_test_llvm --backend=llvm -O3 --thinlto
+          ./build/noqlx_test_llvm | tee /tmp/noqlx_llvm.out
+          grep -qx "NOQLX_UNIT_PASS" /tmp/noqlx_llvm.out
+
+          if [ -d "$GITHUB_WORKSPACE/Spool/src" ] && [ -d "$GITHUB_WORKSPACE/Tern/scurry/src" ]; then
+            "$NOQERI" check tests/full_stack_test.noqeri
+            "$NOQERI" build-exe tests/full_stack_test.noqeri build/full_stack_llvm --backend=llvm -O3 --thinlto
+            ./build/full_stack_llvm | tee /tmp/full_stack.out
+            grep -qx "FULL_STACK_SPOOL_SCURRY_RILL_NOQLX_PASS" /tmp/full_stack.out
+          fi
+
+          rm -rf build /tmp/noqlx_* /tmp/full_stack.out
+
+      - name: Run PG wire E2E & Scurry cross-repo benchmark test
+        working-directory: NoeQLx
+        run: |
+          set -euo pipefail
+          NOQERI_COMPILER="$GITHUB_WORKSPACE/Noqeri/build/noqeri" node tests/e2e_bench_test.mjs | tee /tmp/noqlx_e2e.json
+          grep -q '"md5_auth_passed": true' /tmp/noqlx_e2e.json
+          grep -q '"scram_sha256_auth_passed": true' /tmp/noqlx_e2e.json
+          rm -f /tmp/noqlx_e2e.json

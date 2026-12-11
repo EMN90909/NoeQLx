@@ -9,6 +9,9 @@ module noqlx.native_bridge
 @abi("C") extern function noqlx_nat_pool_total_queries(pool_h: usize): u64
 @abi("C") extern function noqlx_nat_pool_cancel_all(pool_h: usize): void
 @abi("C") extern function noqlx_nat_pool_health_check(pool_h: usize): i32
+@abi("C") extern function noqlx_nat_pool_set_lifecycle(pool_h: usize, idle_check_threshold_ms: u32, max_lifetime_ms: u32): void
+@abi("C") extern function noqlx_nat_pool_ckpt_wal(pool_h: usize): i32
+@abi("C") extern function noqlx_nat_pool_wal_checkpoints(pool_h: usize): u64
 
 @abi("C") extern function noqlx_nat_pool_acquire(pool_h: usize): usize
 @abi("C") extern function noqlx_nat_pool_acquire_ro(pool_h: usize): usize
@@ -17,6 +20,7 @@ module noqlx.native_bridge
 @abi("C") extern function noqlx_nat_conn_in_tx(conn_h: usize): i32
 @abi("C") extern function noqlx_nat_conn_cancel(conn_h: usize): i32
 @abi("C") extern function noqlx_nat_conn_raw_handle(conn_h: usize): usize
+@abi("C") extern function noqlx_nat_conn_created_ms(conn_h: usize): u64
 
 @abi("C") extern function noqlx_nat_tx_begin(conn_h: usize): i32
 @abi("C") extern function noqlx_nat_tx_commit(conn_h: usize): i32
@@ -36,6 +40,7 @@ module noqlx.native_bridge
 @abi("C") extern function noqlx_nat_query_free(q_h: usize): void
 
 @abi("C") extern function noqlx_nat_pool_exec_simple(pool_h: usize, sql: string): i64
+@abi("C") extern function noqlx_nat_pool_batch_exec(pool_h: usize, sql: string): i64
 @abi("C") extern function noqlx_nat_conn_exec_simple(conn_h: usize, sql: string): i32
 
 @abi("C") extern function noqlx_nat_pg_notify(conn_h: usize, channel: string, payload: string): i32

@@ -190,6 +190,103 @@ function test_schema_and_placeholder_rewriting_with_rill(): bool {
     return true
 }
 
+function test_pool_batch_exec(): bool {
+    let opts: PoolOptions
+    pool_options_default(&opts)
+    let pool: Pool
+    if !pool_connect("sqlite:///tmp/noqlx_batch_test.db", &opts, &pool) { return false }
+
+    let aff: i64 = pool_batch_exec(&pool, "DROP TABLE IF EXISTS batch_items; CREATE TABLE batch_items (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO batch_items VALUES (1, 'a;b'); INSERT INTO batch_items VALUES (2, 'c--d'); /* semi;colon */ INSERT INTO batch_items VALUES (3, 'e'); -- trailing")
+    if aff != 3 as i64 { pool_close(&pool); return false }
+
+    // Atomic rollback on mid-batch constraint failure
+    let bad_aff: i64 = pool_batch_exec(&pool, "INSERT INTO batch_items VALUES (4, 'rolled_back'); INSERT INTO batch_items VALUES (1, 'dup_pk')")
+    if bad_aff != -1 as i64 { pool_close(&pool); return false }
+    if pool.last_err.kind != err_unique_violation() { pool_close(&pool); return false }
+
+    // Unsafe interpolation rejection
+    let unsafe_aff: i64 = pool_batch_exec(&pool, "SELECT * FROM batch_items WHERE val = '${x}'")
+    if unsafe_aff != -1 as i64 { pool_close(&pool); return false }
+    if pool.last_err.kind != err_unsafe_query() { pool_close(&pool); return false }
+
+    let conn: PoolConn
+    if !pool_acquire(&pool, &conn) { pool_close(&pool); return false }
+    let q_cnt: Query
+    if !query(&conn, "SELECT COUNT(*) FROM batch_items", &q_cnt) { pool_release(&conn); pool_close(&pool); return false }
+    let rs: ResultSet
+    if !query_fetch_one(&q_cnt, &rs) { pool_release(&conn); pool_close(&pool); return false }
+    let r0: Row
+    result_row(&rs, 0 as i32, &r0)
+    let cnt: i64 = row_get_int(&r0, 0 as i32)
+    result_free(&rs)
+    pool_release(&conn)
+    pool_close(&pool)
+    return cnt == 3 as i64
+}
+
+function test_wal_checkpoint_guard_and_lifecycle(): bool {
+    let opts: PoolOptions
+    pool_options_default(&opts)
+    opts.min_connections = 2 as u32
+    opts.max_connections = 4 as u32
+    opts.idle_check_threshold_ms = 5000 as u32
+    opts.max_lifetime_ms = 60000 as u32
+
+    let pool: Pool
+    if !pool_connect("sqlite:///tmp/noqlx_ckpt_guard.db", &opts, &pool) { return false }
+    if pool_batch_exec(&pool, "DROP TABLE IF EXISTS wal_events; CREATE TABLE wal_events (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL)") < 0 as i64 {
+        pool_close(&pool)
+        return false
+    }
+
+    let ckpt_before: u64 = pool_wal_checkpoints(&pool)
+    let conn: PoolConn
+    if !pool_acquire(&pool, &conn) { pool_close(&pool); return false }
+    if conn.created_ms == 0 as u64 || pool_conn_lifetime_expired(&conn) || conn.idle_check_threshold_ms != 5000 as u32 {
+        pool_release(&conn)
+        pool_close(&pool)
+        return false
+    }
+
+    // Trigger >= 1000 write ops on writer connection -> non-blocking PASSIVE checkpoint guard
+    let i: i64 = 0 as i64
+    while i < 1005 as i64 {
+        let q: Query
+        if !query(&conn, "INSERT INTO wal_events (seq) VALUES ($1)", &q) {
+            pool_release(&conn)
+            pool_close(&pool)
+            return false
+        }
+        query_bind_i64(&q, i)
+        if query_execute(&q) != 1 as i32 {
+            pool_release(&conn)
+            pool_close(&pool)
+            return false
+        }
+        i = i + 1 as i64
+    }
+    pool_release(&conn)
+
+    let ckpt_after_writes: u64 = pool_wal_checkpoints(&pool)
+    if ckpt_after_writes <= ckpt_before {
+        pool_close(&pool)
+        return false
+    }
+
+    // Explicit graceful shutdown WAL TRUNCATE checkpoint hook
+    if !pool_ckpt_wal(&pool) {
+        pool_close(&pool)
+        return false
+    }
+    if pool_wal_checkpoints(&pool) <= ckpt_after_writes {
+        pool_close(&pool)
+        return false
+    }
+
+    pool_close(&pool)
+    return true
+}
+
 function main(): int {
     if !test_sqlite_pool_crud_and_errors() {
         print("NOQLX_FAIL: sqlite_pool_crud_and_errors")
@@ -202,6 +299,14 @@ function main(): int {
     if !test_schema_and_placeholder_rewriting_with_rill() {
         print("NOQLX_FAIL: schema_and_placeholder_rewriting_with_rill")
         return 3
+    }
+    if !test_pool_batch_exec() {
+        print("NOQLX_FAIL: pool_batch_exec")
+        return 4
+    }
+    if !test_wal_checkpoint_guard_and_lifecycle() {
+        print("NOQLX_FAIL: wal_checkpoint_guard_and_lifecycle")
+        return 5
     }
     print("NOQLX_UNIT_PASS")
     return 0
