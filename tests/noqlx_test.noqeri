@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MIT
+import "../src/noqlx.noqeri"
+import "../../Rill/src/rill.noqeri"
+
+function test_sqlite_pool_crud_and_errors(): bool {
+    let opts: PoolOptions
+    pool_options_default(&opts)
+    opts.min_connections = 2 as u32
+    opts.max_connections = 8 as u32
+
+    let pool: Pool
+    if !pool_connect("sqlite:///tmp/noqlx_unit_wal.db", &opts, &pool) { return false }
+    if pool.driver != sqlite_driver_id() { pool_close(&pool); return false }
+    if !pool_health_check(&pool) { pool_close(&pool); return false }
+
+    if pool_exec_simple(&pool, "DROP TABLE IF EXISTS orders") < 0 as i64 { pool_close(&pool); return false }
+    if pool_exec_simple(&pool, "DROP TABLE IF EXISTS users") < 0 as i64 { pool_close(&pool); return false }
+    if pool_exec_simple(&pool, "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, score REAL NOT NULL, active INTEGER NOT NULL)") < 0 as i64 { pool_close(&pool); return false }
+    if pool_exec_simple(&pool, "CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id), cents INTEGER NOT NULL)") < 0 as i64 { pool_close(&pool); return false }
+
+    let conn: PoolConn
+    if !pool_acquire(&pool, &conn) { pool_close(&pool); return false }
+
+    // Parameterized insert with $1..$3 portable placeholders
+    let q1: Query
+    if !query(&conn, "INSERT INTO users (email, score, active) VALUES ($1, $2, $3)", &q1) { pool_release(&conn); pool_close(&pool); return false }
+    query_bind_text(&q1, "ada@noqeri.dev")
+    query_bind_f64(&q1, 98.5)
+    query_bind_bool(&q1, true)
+    if query_execute(&q1) != 1 as i32 { pool_release(&conn); pool_close(&pool); return false }
+
+    // Unique violation -> structured DbError(UniqueViolation, HTTP 409)
+    let q_dup: Query
+    if !query(&conn, "INSERT INTO users (email, score, active) VALUES ($1, $2, $3)", &q_dup) { pool_release(&conn); pool_close(&pool); return false }
+    query_bind_text(&q_dup, "ada@noqeri.dev")
+    query_bind_f64(&q_dup, 50.0)
+    query_bind_bool(&q_dup, false)
+    if query_execute(&q_dup) != -1 as i32 { pool_release(&conn); pool_close(&pool); return false }
+    if q_dup.last_err.kind != err_unique_violation() || q_dup.last_err.http_status != 409 as i32 {
+        pool_release(&conn); pool_close(&pool); return false
+    }
+
+    // Foreign key violation -> structured DbError(ForeignKeyViolation, HTTP 409)
+    let q_fk: Query
+    if !query(&conn, "INSERT INTO orders (user_id, cents) VALUES ($1, $2)", &q_fk) { pool_release(&conn); pool_close(&pool); return false }
+    query_bind_i64(&q_fk, 9999 as i64)
+    query_bind_i64(&q_fk, 1200 as i64)
+    if query_execute(&q_fk) != -1 as i32 { pool_release(&conn); pool_close(&pool); return false }
+    if q_fk.last_err.kind != err_foreign_key_violation() || q_fk.last_err.http_status != 409 as i32 {
+        pool_release(&conn); pool_close(&pool); return false
+    }
+
+    // Unsafe interpolation rejection
+    let q_bad: Query
+    if query(&conn, "SELECT * FROM users WHERE email = '${user}'", &q_bad) {
+        pool_release(&conn); pool_close(&pool); return false
+    }
+    if q_bad.last_err.kind != err_unsafe_query() || q_bad.last_err.http_status != 400 as i32 {
+        pool_release(&conn); pool_close(&pool); return false
+    }
+
+    // fetchOne + Row zero-copy accessors + JSON/NQON/NQONL/NQSV exports
+    let q_sel: Query
+    if !query(&conn, "SELECT id, email, score, active FROM users WHERE email = $1", &q_sel) { pool_release(&conn); pool_close(&pool); return false }
+    query_bind_text(&q_sel, "ada@noqeri.dev")
+    let rs: ResultSet
+    if !query_fetch_one(&q_sel, &rs) { pool_release(&conn); pool_close(&pool); return false }
+    if rs.row_count != 1 as i32 || rs.col_count != 4 as i32 {
+        result_free(&rs); pool_release(&conn); pool_close(&pool); return false
+    }
+    let row0: Row
+    if !result_row(&rs, 0 as i32, &row0) { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    if row_get_int(&row0, 0 as i32) != 1 as i64 { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    if !noqlx_str_eq(row_get_text(&row0, 1 as i32), "ada@noqeri.dev") { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    if !row_get_bool(&row0, 3 as i32) { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    if noqlx_str_eq(result_to_json(&rs), "[]") { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    if noqlx_str_eq(result_to_nqon(&rs), "") { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    if noqlx_str_eq(result_to_nqsv(&rs), "") { result_free(&rs); pool_release(&conn); pool_close(&pool); return false }
+    result_free(&rs)
+
+    // fetchOne on 0 rows -> err_not_found (404)
+    let q_miss: Query
+    if !query(&conn, "SELECT id FROM users WHERE email = $1", &q_miss) { pool_release(&conn); pool_close(&pool); return false }
+    query_bind_text(&q_miss, "nobody@noqeri.dev")
+    let rs_miss: ResultSet
+    if query_fetch_one(&q_miss, &rs_miss) { result_free(&rs_miss); pool_release(&conn); pool_close(&pool); return false }
+    if q_miss.last_err.kind != err_not_found() || q_miss.last_err.http_status != 404 as i32 {
+        pool_release(&conn); pool_close(&pool); return false
+    }
+
+    // Etch QueryAs<int> monomorphization test
+    let qa: QueryAs<int>
+    query_as_init(&qa, "SELECT id FROM users", 0)
+    if etch_from_row_tag(42) != 42 { pool_release(&conn); pool_close(&pool); return false }
+
+    // Escape hatch: SQLite PRAGMA
+    if !sqlite_pragma(conn.handle, "PRAGMA wal_checkpoint(PASSIVE)") { pool_release(&conn); pool_close(&pool); return false }
+
+    pool_release(&conn)
+    pool_close(&pool)
+    return true
+}
+
+function test_tx_savepoint_and_auto_rollback(): bool {
+    let opts: PoolOptions
+    pool_options_default(&opts)
+    let pool: Pool
+    if !pool_connect("sqlite://:memory:", &opts, &pool) { return false }
+    if pool_exec_simple(&pool, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)") < 0 as i64 { pool_close(&pool); return false }
+
+    // 1. Committed TX + rolled-back savepoint
+    let tx1: Tx
+    if !pool_begin(&pool, &tx1) { pool_close(&pool); return false }
+    let q1: Query
+    query_on_tx(&tx1, "INSERT INTO items (id, name) VALUES ($1, $2)", &q1)
+    query_bind_i64(&q1, 1 as i64)
+    query_bind_text(&q1, "kept")
+    if query_execute(&q1) != 1 as i32 { tx_guard_drop(&tx1); pool_close(&pool); return false }
+
+    if !tx_savepoint(&tx1, "sp1") { tx_guard_drop(&tx1); pool_close(&pool); return false }
+    let q2: Query
+    query_on_tx(&tx1, "INSERT INTO items (id, name) VALUES ($1, $2)", &q2)
+    query_bind_i64(&q2, 2 as i64)
+    query_bind_text(&q2, "reverted")
+    if query_execute(&q2) != 1 as i32 { tx_guard_drop(&tx1); pool_close(&pool); return false }
+    if !tx_rollback_to(&tx1, "sp1") { tx_guard_drop(&tx1); pool_close(&pool); return false }
+    if !tx_commit(&tx1) { tx_guard_drop(&tx1); pool_close(&pool); return false }
+
+    // 2. Uncommitted TX dropped via tx_guard_drop -> auto rollback
+    let tx2: Tx
+    if !pool_begin(&pool, &tx2) { pool_close(&pool); return false }
+    let q3: Query
+    query_on_tx(&tx2, "INSERT INTO items (id, name) VALUES ($1, $2)", &q3)
+    query_bind_i64(&q3, 3 as i64)
+    query_bind_text(&q3, "dropped_tx")
+    if query_execute(&q3) != 1 as i32 { tx_guard_drop(&tx2); pool_close(&pool); return false }
+    tx_guard_drop(&tx2)
+    if !tx2.rolled_back { pool_close(&pool); return false }
+
+    // Verify exact row count = 1 (only "kept")
+    let conn: PoolConn
+    if !pool_acquire(&pool, &conn) { pool_close(&pool); return false }
+    let q_cnt: Query
+    query(&conn, "SELECT COUNT(*) FROM items", &q_cnt)
+    let rs: ResultSet
+    if !query_fetch_one(&q_cnt, &rs) { pool_release(&conn); pool_close(&pool); return false }
+    let r0: Row
+    result_row(&rs, 0 as i32, &r0)
+    let cnt: i64 = row_get_int(&r0, 0 as i32)
+    result_free(&rs)
+    pool_release(&conn)
+    pool_close(&pool)
+    return cnt == 1 as i64
+}
+
+function test_schema_and_placeholder_rewriting_with_rill(): bool {
+    // Verify Rill runtime primitives work side by side cleanly
+    let slots: [u64; 32]
+    let rt: Runtime
+    runtimeInit(&rt, 1 as usize, 32 as usize, slice(&slots[0 as usize], 32 as usize), 32 as usize)
+    let arena: Arena
+    if !arenaInit(&arena, 2048 as usize) { return false }
+
+    // Verify .noeql static schema checker
+    let reg: SchemaRegistry
+    schema_registry_init(&reg)
+    schema_register_column(&reg, "users", "email", "text", false, true)
+    schema_register_column(&reg, "users", "score", "f64", false, false)
+
+    let ok_sql: [u8; 46] = [
+        83 as u8, 69 as u8, 76 as u8, 69 as u8, 67 as u8, 84 as u8, 32 as u8,
+        105 as u8, 100 as u8, 32 as u8, 70 as u8, 82 as u8, 79 as u8, 77 as u8, 32 as u8,
+        117 as u8, 115 as u8, 101 as u8, 114 as u8, 115 as u8, 32 as u8,
+        87 as u8, 72 as u8, 69 as u8, 82 as u8, 69 as u8, 32 as u8,
+        101 as u8, 109 as u8, 97 as u8, 105 as u8, 108 as u8, 32 as u8, 61 as u8, 32 as u8, 36 as u8, 49 as u8,
+        0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8
+    ]
+    let valid_len: usize = 37 as usize
+    let sql_view: []u8 = slice(&ok_sql[0 as usize], valid_len)
+    if !schema_validate_query(&reg, "users", "email", sql_view, 1 as i32) { return false }
+    if schema_validate_query(&reg, "users", "missing_col", sql_view, 1 as i32) { return false }
+    if schema_validate_query(&reg, "ghost_table", "email", sql_view, 1 as i32) { return false }
+    if schema_validate_query(&reg, "users", "email", sql_view, 2 as i32) { return false }
+
+    // Placeholder rewrite $1 -> ?1 preserving '$1' literal
+    let out_buf: [u8; 64]
+    let rw_len: isize = sqlite_normalize_placeholders(sql_view, slice(&out_buf[0 as usize], 64 as usize))
+    if rw_len != 37 as isize { return false }
+    if out_buf[35 as usize] != 63 as u8 || out_buf[36 as usize] != 49 as u8 { return false }
+    return true
+}
+
+function main(): int {
+    if !test_sqlite_pool_crud_and_errors() {
+        print("NOQLX_FAIL: sqlite_pool_crud_and_errors")
+        return 1
+    }
+    if !test_tx_savepoint_and_auto_rollback() {
+        print("NOQLX_FAIL: tx_savepoint_and_auto_rollback")
+        return 2
+    }
+    if !test_schema_and_placeholder_rewriting_with_rill() {
+        print("NOQLX_FAIL: schema_and_placeholder_rewriting_with_rill")
+        return 3
+    }
+    print("NOQLX_UNIT_PASS")
+    return 0
+}
+
+let _rc: int = main()

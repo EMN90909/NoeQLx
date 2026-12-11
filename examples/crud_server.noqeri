@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+import "../src/noqlx.noqeri"
+import "../../Tern/scurry/src/native_bridge.noqeri"
+
+@abi("C") extern function noqlx_scurry_mount_crud(app_handle: usize, pool_handle: usize): i32
+
+export function run_crud_server(db_uri: string, host: string, port: u16, workers: u32): int {
+    let opts: PoolOptions
+    pool_options_default(&opts)
+    opts.min_connections = 4 as u32
+    opts.max_connections = 16 as u32
+
+    let pool: Pool
+    if !pool_connect(db_uri, &opts, &pool) { return 1 }
+
+    pool_exec_simple(&pool, "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, score REAL NOT NULL, active INTEGER NOT NULL)")
+    let ins: PoolConn
+    if pool_acquire(&pool, &ins) {
+        let q: Query
+        if query(&ins, "INSERT OR IGNORE INTO users (id, email, score, active) VALUES ($1, $2, $3, $4)", &q) {
+            query_bind_i64(&q, 1 as i64)
+            query_bind_text(&q, "ada@noqeri.dev")
+            query_bind_f64(&q, 99.5)
+            query_bind_bool(&q, true)
+            query_execute(&q)
+        }
+        pool_release(&ins)
+    }
+
+    let app: usize = native_app_new(workers, 1048576 as u32, 5000 as u32)
+    if app == 0 as usize { pool_close(&pool); return 2 }
+    native_use_cors(app, "*")
+    native_use_json_guard(app, 65536 as u32)
+    noqlx_scurry_mount_crud(app, pool.handle)
+    let rc: int = native_listen(app, host, port)
+    native_app_free(app)
+    pool_close(&pool)
+    return rc
+}

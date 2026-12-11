@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT
+module noqlx.pg_driver
+
+import "./native_bridge.noqeri"
+import "./row.noqeri"
+
+export function pg_driver_id(): i32 { return 2 as i32 }
+
+export function pg_is_postgres_uri(uri: string): bool {
+    return noqlx_zig_uri_driver(uri) == 2 as i32
+}
+
+// Classifies 5-byte PostgreSQL SQLSTATE string into structured NoeQLx DbError kind.
+export function pg_classify_sqlstate_bytes(state: []u8): i32 {
+    if len(state) < 5 as usize { return err_protocol_error() }
+    unsafe {
+        return noqlx_rs_classify_sqlstate(&state[0 as usize])
+    }
+}
+
+// Sends PostgreSQL out-of-band CancelRequest (pid + secret_key) over a side socket.
+export function pg_cancel_query(conn_handle: usize): bool {
+    if conn_handle == 0 as usize { return false }
+    return noqlx_nat_conn_cancel(conn_handle) != 0 as i32
+}
+
+// Escape hatch: issue NOTIFY payload via parameterized pg_notify($1, $2).
+export function pg_notify(conn_handle: usize, channel: string, payload: string): bool {
+    if conn_handle == 0 as usize { return false }
+    return noqlx_nat_pg_notify(conn_handle, channel, payload) != 0 as i32
+}
+
+// Escape hatch: poll asynchronous NotificationResponse frame ("channel:payload" or "").
+export function pg_poll_notify(conn_handle: usize, timeout_ms: i32): string {
+    if conn_handle == 0 as usize { return "" }
+    return noqlx_nat_pg_poll_notify(conn_handle, timeout_ms)
+}

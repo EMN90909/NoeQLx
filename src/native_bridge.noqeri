@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MIT
+module noqlx.native_bridge
+
+@abi("C") extern function noqlx_nat_pool_connect(uri: string, min_conns: u32, max_conns: u32, acquire_timeout_ms: u32, stmt_timeout_ms: u32, idle_timeout_ms: u32, wal_mode: i32, foreign_keys: i32): usize
+@abi("C") extern function noqlx_nat_pool_close(pool_h: usize): void
+@abi("C") extern function noqlx_nat_pool_driver(pool_h: usize): i32
+@abi("C") extern function noqlx_nat_pool_active_conns(pool_h: usize): i32
+@abi("C") extern function noqlx_nat_pool_idle_conns(pool_h: usize): i32
+@abi("C") extern function noqlx_nat_pool_total_queries(pool_h: usize): u64
+@abi("C") extern function noqlx_nat_pool_cancel_all(pool_h: usize): void
+@abi("C") extern function noqlx_nat_pool_health_check(pool_h: usize): i32
+
+@abi("C") extern function noqlx_nat_pool_acquire(pool_h: usize): usize
+@abi("C") extern function noqlx_nat_pool_acquire_ro(pool_h: usize): usize
+@abi("C") extern function noqlx_nat_conn_release(conn_h: usize): void
+@abi("C") extern function noqlx_nat_conn_driver(conn_h: usize): i32
+@abi("C") extern function noqlx_nat_conn_in_tx(conn_h: usize): i32
+@abi("C") extern function noqlx_nat_conn_cancel(conn_h: usize): i32
+@abi("C") extern function noqlx_nat_conn_raw_handle(conn_h: usize): usize
+
+@abi("C") extern function noqlx_nat_tx_begin(conn_h: usize): i32
+@abi("C") extern function noqlx_nat_tx_commit(conn_h: usize): i32
+@abi("C") extern function noqlx_nat_tx_rollback(conn_h: usize): i32
+@abi("C") extern function noqlx_nat_tx_savepoint(conn_h: usize, name: string): i32
+@abi("C") extern function noqlx_nat_tx_rollback_to(conn_h: usize, name: string): i32
+
+@abi("C") extern function noqlx_nat_query_new(conn_h: usize, sql: string): usize
+@abi("C") extern function noqlx_nat_query_bind_null(q_h: usize, idx: i32): i32
+@abi("C") extern function noqlx_nat_query_bind_bool(q_h: usize, idx: i32, val: i32): i32
+@abi("C") extern function noqlx_nat_query_bind_i64(q_h: usize, idx: i32, val: i64): i32
+@abi("C") extern function noqlx_nat_query_bind_f64(q_h: usize, idx: i32, val: float): i32
+@abi("C") extern function noqlx_nat_query_bind_text(q_h: usize, idx: i32, val: string): i32
+@abi("C") extern function noqlx_nat_query_execute(q_h: usize): i32
+@abi("C") extern function noqlx_nat_query_fetch_all(q_h: usize): usize
+@abi("C") extern function noqlx_nat_query_fetch_one(q_h: usize): usize
+@abi("C") extern function noqlx_nat_query_free(q_h: usize): void
+
+@abi("C") extern function noqlx_nat_pool_exec_simple(pool_h: usize, sql: string): i64
+@abi("C") extern function noqlx_nat_conn_exec_simple(conn_h: usize, sql: string): i32
+
+@abi("C") extern function noqlx_nat_pg_notify(conn_h: usize, channel: string, payload: string): i32
+@abi("C") extern function noqlx_nat_pg_poll_notify(conn_h: usize, timeout_ms: i32): string
+
+@abi("C") extern function noqlx_nat_result_row_count(res_h: usize): i32
+@abi("C") extern function noqlx_nat_result_col_count(res_h: usize): i32
+@abi("C") extern function noqlx_nat_result_col_name(res_h: usize, col: i32): string
+@abi("C") extern function noqlx_nat_result_is_null(res_h: usize, row: i32, col: i32): i32
+@abi("C") extern function noqlx_nat_result_get_i64(res_h: usize, row: i32, col: i32): i64
+@abi("C") extern function noqlx_nat_result_get_f64(res_h: usize, row: i32, col: i32): float
+@abi("C") extern function noqlx_nat_result_get_bool(res_h: usize, row: i32, col: i32): i32
+@abi("C") extern function noqlx_nat_result_get_text(res_h: usize, row: i32, col: i32): string
+@abi("C") extern function noqlx_nat_result_rows_affected(res_h: usize): i64
+@abi("C") extern function noqlx_nat_result_free(res_h: usize): void
+@abi("C") extern function noqlx_nat_result_export(res_h: usize, format_kind: i32): string
+
+@abi("C") extern function noqlx_nat_last_err_kind(): i32
+@abi("C") extern function noqlx_nat_last_err_code(): i32
+@abi("C") extern function noqlx_nat_last_err_sqlstate(): string
+@abi("C") extern function noqlx_nat_last_err_msg(): string
+
+@abi("C") extern function noqlx_zig_now_ms(): u64
+@abi("C") extern function noqlx_zig_deadline_expired(start_ms: u64, now_ms: u64, timeout_ms: u32): i32
+@abi("C") extern function noqlx_zig_uri_driver(uri: string): i32
+@abi("C") extern function noqlx_zig_is_read_sql(sql: string): i32
+
+@abi("C") extern function noqlx_rs_count_params(sql: *u8, sql_len: usize): i32
+@abi("C") extern function noqlx_rs_classify_sqlstate(state: *u8): i32
+@abi("C") extern function noqlx_rs_rewrite_pg_to_sqlite(sql: *u8, sql_len: usize, out: *u8, out_cap: usize): isize
+@abi("C") extern function noqlx_rs_fnv1a64(ptr: *u8, len: usize): u64
+
+export function noqlx_str_eq(a: string, b: string): bool {
+    return a == b
+}

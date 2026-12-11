@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+module noqlx.tx
+
+import "./native_bridge.noqeri"
+import "./row.noqeri"
+
+// Linear Leash-tracked Transaction guard with savepoints and automatic rollback on drop.
+record Tx {
+    conn_handle: usize
+    driver: i32
+    active: bool
+    committed: bool
+    rolled_back: bool
+    owns_conn: bool
+    savepoint_depth: i32
+    last_err: DbError
+}
+
+export function tx_begin(conn_handle: usize, owns_conn: bool, out: *Tx): bool {
+    if out == null || conn_handle == 0 as usize { return false }
+    db_error_none(&out.last_err)
+    out.conn_handle = conn_handle
+    out.driver = noqlx_nat_conn_driver(conn_handle)
+    out.active = false
+    out.committed = false
+    out.rolled_back = false
+    out.owns_conn = owns_conn
+    out.savepoint_depth = 0 as i32
+    if noqlx_nat_tx_begin(conn_handle) == 0 as i32 {
+        db_capture_last_error(&out.last_err)
+        if owns_conn { noqlx_nat_conn_release(conn_handle) }
+        out.conn_handle = 0 as usize
+        return false
+    }
+    out.active = true
+    return true
+}
+
+export function tx_savepoint(tx: *Tx, name: string): bool {
+    if tx == null || !tx.active || tx.conn_handle == 0 as usize { return false }
+    if noqlx_nat_tx_savepoint(tx.conn_handle, name) == 0 as i32 {
+        db_capture_last_error(&tx.last_err)
+        return false
+    }
+    tx.savepoint_depth = tx.savepoint_depth + 1 as i32
+    return true
+}
+
+export function tx_rollback_to(tx: *Tx, name: string): bool {
+    if tx == null || !tx.active || tx.conn_handle == 0 as usize { return false }
+    if noqlx_nat_tx_rollback_to(tx.conn_handle, name) == 0 as i32 {
+        db_capture_last_error(&tx.last_err)
+        return false
+    }
+    if tx.savepoint_depth > 0 as i32 {
+        tx.savepoint_depth = tx.savepoint_depth - 1 as i32
+    }
+    return true
+}
+
+export function tx_commit(tx: *Tx): bool {
+    if tx == null || !tx.active || tx.conn_handle == 0 as usize { return false }
+    let ok: bool = noqlx_nat_tx_commit(tx.conn_handle) != 0 as i32
+    if !ok {
+        db_capture_last_error(&tx.last_err)
+        noqlx_nat_tx_rollback(tx.conn_handle)
+        tx.rolled_back = true
+    } else {
+        tx.committed = true
+    }
+    tx.active = false
+    if tx.owns_conn {
+        noqlx_nat_conn_release(tx.conn_handle)
+        tx.conn_handle = 0 as usize
+    }
+    return ok
+}
+
+export function tx_rollback(tx: *Tx): bool {
+    if tx == null || !tx.active || tx.conn_handle == 0 as usize { return false }
+    let ok: bool = noqlx_nat_tx_rollback(tx.conn_handle) != 0 as i32
+    if !ok { db_capture_last_error(&tx.last_err) }
+    tx.active = false
+    tx.rolled_back = true
+    if tx.owns_conn {
+        noqlx_nat_conn_release(tx.conn_handle)
+        tx.conn_handle = 0 as usize
+    }
+    return ok
+}
+
+// Called at scope exit / early ? error return: guarantees uncommitted transactions roll back automatically.
+export function tx_guard_drop(tx: *Tx): void {
+    if tx == null { return }
+    if tx.active && !tx.committed && !tx.rolled_back {
+        tx_rollback(tx)
+        return
+    }
+    if tx.owns_conn && tx.conn_handle != 0 as usize {
+        noqlx_nat_conn_release(tx.conn_handle)
+        tx.conn_handle = 0 as usize
+    }
+}

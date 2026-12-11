@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT
+module noqlx.row
+
+import "./native_bridge.noqeri"
+
+// Value kind tags
+export function db_val_null(): i32 { return 0 as i32 }
+export function db_val_bool(): i32 { return 1 as i32 }
+export function db_val_int(): i32 { return 2 as i32 }
+export function db_val_float(): i32 { return 3 as i32 }
+export function db_val_text(): i32 { return 4 as i32 }
+export function db_val_bytes(): i32 { return 5 as i32 }
+
+// Structured Error Kinds (aligned with SQLSTATE + SQLite extended codes)
+export function err_ok(): i32 { return 0 as i32 }
+export function err_unique_violation(): i32 { return 1 as i32 }
+export function err_foreign_key_violation(): i32 { return 2 as i32 }
+export function err_connection_closed(): i32 { return 3 as i32 }
+export function err_syntax_error(): i32 { return 4 as i32 }
+export function err_cancelled(): i32 { return 5 as i32 }
+export function err_constraint_violation(): i32 { return 6 as i32 }
+export function err_timeout(): i32 { return 7 as i32 }
+export function err_pool_exhausted(): i32 { return 8 as i32 }
+export function err_protocol_error(): i32 { return 9 as i32 }
+export function err_serialization_failure(): i32 { return 10 as i32 }
+export function err_not_found(): i32 { return 11 as i32 }
+export function err_type_mismatch(): i32 { return 12 as i32 }
+export function err_unsafe_query(): i32 { return 13 as i32 }
+
+record DbError {
+    active: bool
+    kind: i32
+    code: i32
+    http_status: i32
+    sqlstate: string
+    message: string
+}
+
+record DbValue {
+    kind: i32
+    b_val: bool
+    i_val: i64
+    f_val: float
+    text_val: string
+}
+
+// Scoped Row Cursor borrowing directly from native statement/wire arena
+record Row {
+    result_handle: usize
+    row_index: i32
+    col_count: i32
+}
+
+record ResultSet {
+    handle: usize
+    row_count: i32
+    col_count: i32
+    rows_affected: i64
+}
+
+export function db_error_none(err: *DbError): void {
+    if err == null { return }
+    err.active = false
+    err.kind = 0 as i32
+    err.code = 0 as i32
+    err.http_status = 200 as i32
+    err.sqlstate = "00000"
+    err.message = ""
+}
+
+// Maps NoeQLx error kind -> Scurry HTTP status (409 Conflict, 400 Bad Request, 503 Unavailable, 404 Not Found, 504 Timeout).
+export function db_error_to_http_status(kind: i32): i32 {
+    if kind == 1 as i32 || kind == 2 as i32 || kind == 6 as i32 || kind == 10 as i32 { return 409 as i32 }
+    if kind == 4 as i32 || kind == 12 as i32 || kind == 13 as i32 { return 400 as i32 }
+    if kind == 11 as i32 { return 404 as i32 }
+    if kind == 7 as i32 { return 504 as i32 }
+    if kind == 3 as i32 || kind == 8 as i32 || kind == 5 as i32 { return 503 as i32 }
+    if kind == 0 as i32 { return 200 as i32 }
+    return 500 as i32
+}
+
+export function db_capture_last_error(err: *DbError): bool {
+    if err == null { return false }
+    let k: i32 = noqlx_nat_last_err_kind()
+    if k == 0 as i32 {
+        db_error_none(err)
+        return false
+    }
+    err.active = true
+    err.kind = k
+    err.code = noqlx_nat_last_err_code()
+    err.http_status = db_error_to_http_status(k)
+    err.sqlstate = noqlx_nat_last_err_sqlstate()
+    err.message = noqlx_nat_last_err_msg()
+    return true
+}
+
+export function db_value_null(v: *DbValue): void {
+    if v == null { return }
+    v.kind = 0 as i32
+    v.b_val = false
+    v.i_val = 0 as i64
+    v.f_val = 0.0
+    v.text_val = ""
+}
+
+export function db_value_int(v: *DbValue, val: i64): void {
+    if v == null { return }
+    v.kind = 2 as i32
+    v.b_val = val != 0 as i64
+    v.i_val = val
+    v.f_val = val as float
+    v.text_val = ""
+}
+
+export function db_value_float(v: *DbValue, val: float): void {
+    if v == null { return }
+    v.kind = 3 as i32
+    v.b_val = val != 0.0
+    v.i_val = val as i64
+    v.f_val = val
+    v.text_val = ""
+}
+
+export function db_value_bool(v: *DbValue, val: bool): void {
+    if v == null { return }
+    v.kind = 1 as i32
+    v.b_val = val
+    if val { v.i_val = 1 as i64 } else { v.i_val = 0 as i64 }
+    v.f_val = v.i_val as float
+    v.text_val = ""
+}
+
+export function db_value_text(v: *DbValue, val: string): void {
+    if v == null { return }
+    v.kind = 4 as i32
+    v.b_val = true
+    v.i_val = 0 as i64
+    v.f_val = 0.0
+    v.text_val = val
+}
+
+export function result_wrap(handle: usize, out: *ResultSet): bool {
+    if out == null || handle == 0 as usize { return false }
+    out.handle = handle
+    out.row_count = noqlx_nat_result_row_count(handle)
+    out.col_count = noqlx_nat_result_col_count(handle)
+    out.rows_affected = noqlx_nat_result_rows_affected(handle)
+    return true
+}
+
+export function result_free(res: *ResultSet): void {
+    if res == null || res.handle == 0 as usize { return }
+    noqlx_nat_result_free(res.handle)
+    res.handle = 0 as usize
+    res.row_count = 0 as i32
+    res.col_count = 0 as i32
+    res.rows_affected = 0 as i64
+}
+
+export function result_row(res: *ResultSet, row_idx: i32, out: *Row): bool {
+    if res == null || out == null || res.handle == 0 as usize { return false }
+    if row_idx < 0 as i32 || row_idx >= res.row_count { return false }
+    out.result_handle = res.handle
+    out.row_index = row_idx
+    out.col_count = res.col_count
+    return true
+}
+
+export function row_col_count(r: *Row): i32 {
+    if r == null { return 0 as i32 }
+    return r.col_count
+}
+
+export function row_col_name(r: *Row, col: i32): string {
+    if r == null || r.result_handle == 0 as usize { return "" }
+    return noqlx_nat_result_col_name(r.result_handle, col)
+}
+
+export function row_is_null(r: *Row, col: i32): bool {
+    if r == null || r.result_handle == 0 as usize { return true }
+    return noqlx_nat_result_is_null(r.result_handle, r.row_index, col) != 0 as i32
+}
+
+export function row_get_int(r: *Row, col: i32): i64 {
+    if r == null || r.result_handle == 0 as usize { return 0 as i64 }
+    return noqlx_nat_result_get_i64(r.result_handle, r.row_index, col)
+}
+
+export function row_get_float(r: *Row, col: i32): float {
+    if r == null || r.result_handle == 0 as usize { return 0.0 }
+    return noqlx_nat_result_get_f64(r.result_handle, r.row_index, col)
+}
+
+export function row_get_bool(r: *Row, col: i32): bool {
+    if r == null || r.result_handle == 0 as usize { return false }
+    return noqlx_nat_result_get_bool(r.result_handle, r.row_index, col) != 0 as i32
+}
+
+export function row_get_text(r: *Row, col: i32): string {
+    if r == null || r.result_handle == 0 as usize { return "" }
+    return noqlx_nat_result_get_text(r.result_handle, r.row_index, col)
+}
+
+// Generic Etch<T> compile-time monomorphized typed row & parameter helper
+record QueryAs<T> {
+    tag: i32
+    sql: string
+    mapped_count: i32
+    sample: T
+}
+
+export function query_as_init<T>(q: *QueryAs<T>, sql: string, zero_val: T): void {
+    if q == null { return }
+    q.tag = 1 as i32
+    q.sql = sql
+    q.mapped_count = 0 as i32
+    q.sample = zero_val
+}
+
+export function etch_from_row_tag<T>(val: T): T {
+    return val
+}
+
+// Native zero-intermediate-allocation Result exports (JSON, NQON, NQONL, NQSV)
+export function result_to_json(res: *ResultSet): string {
+    if res == null || res.handle == 0 as usize { return "[]" }
+    return noqlx_nat_result_export(res.handle, 0 as i32)
+}
+
+export function result_to_nqon(res: *ResultSet): string {
+    if res == null || res.handle == 0 as usize { return "rows = []" }
+    return noqlx_nat_result_export(res.handle, 1 as i32)
+}
+
+export function result_to_nqonl(res: *ResultSet): string {
+    if res == null || res.handle == 0 as usize { return "" }
+    return noqlx_nat_result_export(res.handle, 2 as i32)
+}
+
+export function result_to_nqsv(res: *ResultSet): string {
+    if res == null || res.handle == 0 as usize { return "" }
+    return noqlx_nat_result_export(res.handle, 3 as i32)
+}

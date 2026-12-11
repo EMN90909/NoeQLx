@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+module noqlx
+
+import "./native_bridge.noqeri"
+import "./row.noqeri"
+import "./sqlite_driver.noqeri"
+import "./pg_driver.noqeri"
+import "./tx.noqeri"
+import "./pool.noqeri"
+import "./schema_check.noqeri"
+
+record Query {
+    handle: usize
+    conn_handle: usize
+    sql: string
+    next_bind_idx: i32
+    valid: bool
+    last_err: DbError
+}
+
+export function noqlx_version(): int { return 1 }
+
+// Pool helpers re-exported cleanly at top-level module
+export function pool_begin(p: *Pool, out: *Tx): bool {
+    if p == null || out == null { return false }
+    let conn: PoolConn
+    if !pool_acquire(p, &conn) { return false }
+    return tx_begin(conn.handle, true, out)
+}
+
+export function conn_begin(conn: *PoolConn, out: *Tx): bool {
+    if conn == null || !conn.active || out == null { return false }
+    return tx_begin(conn.handle, false, out)
+}
+
+// Creates a parameterized prepared Query against a PoolConn.
+export function query(conn: *PoolConn, sql: string, out: *Query): bool {
+    if out == null { return false }
+    db_error_none(&out.last_err)
+    out.handle = 0 as usize
+    out.conn_handle = 0 as usize
+    out.sql = sql
+    out.next_bind_idx = 1 as i32
+    out.valid = false
+    if conn == null || !conn.active || conn.handle == 0 as usize { return false }
+    let qh: usize = noqlx_nat_query_new(conn.handle, sql)
+    if qh == 0 as usize {
+        db_capture_last_error(&out.last_err)
+        return false
+    }
+    out.handle = qh
+    out.conn_handle = conn.handle
+    out.valid = true
+    return true
+}
+
+export function query_on_tx(tx: *Tx, sql: string, out: *Query): bool {
+    if out == null || tx == null || !tx.active { return false }
+    db_error_none(&out.last_err)
+    let qh: usize = noqlx_nat_query_new(tx.conn_handle, sql)
+    if qh == 0 as usize {
+        db_capture_last_error(&out.last_err)
+        out.valid = false
+        return false
+    }
+    out.handle = qh
+    out.conn_handle = tx.conn_handle
+    out.sql = sql
+    out.next_bind_idx = 1 as i32
+    out.valid = true
+    return true
+}
+
+export function query_bind_null(q: *Query): bool {
+    if q == null || !q.valid { return false }
+    let ok: bool = noqlx_nat_query_bind_null(q.handle, q.next_bind_idx) != 0 as i32
+    if ok { q.next_bind_idx = q.next_bind_idx + 1 as i32 }
+    return ok
+}
+
+export function query_bind_bool(q: *Query, val: bool): bool {
+    if q == null || !q.valid { return false }
+    let b: i32 = 0 as i32
+    if val { b = 1 as i32 }
+    let ok: bool = noqlx_nat_query_bind_bool(q.handle, q.next_bind_idx, b) != 0 as i32
+    if ok { q.next_bind_idx = q.next_bind_idx + 1 as i32 }
+    return ok
+}
+
+export function query_bind_i64(q: *Query, val: i64): bool {
+    if q == null || !q.valid { return false }
+    let ok: bool = noqlx_nat_query_bind_i64(q.handle, q.next_bind_idx, val) != 0 as i32
+    if ok { q.next_bind_idx = q.next_bind_idx + 1 as i32 }
+    return ok
+}
+
+export function query_bind_f64(q: *Query, val: float): bool {
+    if q == null || !q.valid { return false }
+    let ok: bool = noqlx_nat_query_bind_f64(q.handle, q.next_bind_idx, val) != 0 as i32
+    if ok { q.next_bind_idx = q.next_bind_idx + 1 as i32 }
+    return ok
+}
+
+export function query_bind_text(q: *Query, val: string): bool {
+    if q == null || !q.valid { return false }
+    let ok: bool = noqlx_nat_query_bind_text(q.handle, q.next_bind_idx, val) != 0 as i32
+    if ok { q.next_bind_idx = q.next_bind_idx + 1 as i32 }
+    return ok
+}
+
+export function query_execute(q: *Query): i32 {
+    if q == null || !q.valid { return -1 as i32 }
+    let aff: i32 = noqlx_nat_query_execute(q.handle)
+    if aff < 0 as i32 { db_capture_last_error(&q.last_err) }
+    noqlx_nat_query_free(q.handle)
+    q.handle = 0 as usize
+    q.valid = false
+    return aff
+}
+
+export function query_fetch_all(q: *Query, out: *ResultSet): bool {
+    if q == null || !q.valid || out == null { return false }
+    let rh: usize = noqlx_nat_query_fetch_all(q.handle)
+    if rh == 0 as usize { db_capture_last_error(&q.last_err) }
+    noqlx_nat_query_free(q.handle)
+    q.handle = 0 as usize
+    q.valid = false
+    return result_wrap(rh, out)
+}
+
+export function query_fetch_one(q: *Query, out: *ResultSet): bool {
+    if q == null || !q.valid || out == null { return false }
+    let rh: usize = noqlx_nat_query_fetch_one(q.handle)
+    if rh == 0 as usize { db_capture_last_error(&q.last_err) }
+    noqlx_nat_query_free(q.handle)
+    q.handle = 0 as usize
+    q.valid = false
+    return result_wrap(rh, out)
+}
+
+// fetch_optional: returns true with empty ResultSet if 0 rows, false only on DB error.
+export function query_fetch_optional(q: *Query, out: *ResultSet): bool {
+    return query_fetch_all(q, out)
+}
+
+// Streaming NQONL helper returning serialized newline-delimited NQON cursor output scoped to out_rs.
+export function query_fetch_stream_nqonl(q: *Query, out_rs: *ResultSet): string {
+    if !query_fetch_all(q, out_rs) { return "" }
+    return result_to_nqonl(out_rs)
+}
+
+export function query_free(q: *Query): void {
+    if q == null || q.handle == 0 as usize { return }
+    noqlx_nat_query_free(q.handle)
+    q.handle = 0 as usize
+    q.valid = false
+}
+
+// Driver escape hatches
+export function conn_as_sqlite(conn: *PoolConn): usize {
+    if conn == null || !conn.active || conn.driver != sqlite_driver_id() { return 0 as usize }
+    return noqlx_nat_conn_raw_handle(conn.handle)
+}
+
+export function conn_as_postgres(conn: *PoolConn): usize {
+    if conn == null || !conn.active || conn.driver != pg_driver_id() { return 0 as usize }
+    return noqlx_nat_conn_raw_handle(conn.handle)
+}
+
+export function pool_exec_simple(p: *Pool, sql: string): i64 {
+    if p == null || p.handle == 0 as usize { return -1 as i64 }
+    return noqlx_nat_pool_exec_simple(p.handle, sql)
+}

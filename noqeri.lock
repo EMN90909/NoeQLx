@@ -1,0 +1,9 @@
+format = "noqeri.lock.v1"
+package = "noqlx"
+version = "1.0.0"
+
+[dependencies]
+rill = { path = "../Rill", version = "0.1.0" }
+noqeri_sqlite = { path = "../noqeri-sqlite", version = "1.0.0" }
+noqeri_net = { path = "../noqeri-net", version = "1.0.0" }
+noqeri_json = { path = "../noqeri-json", version = "1.0.0" }

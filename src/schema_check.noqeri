@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+module noqlx.schema_check
+
+import "./native_bridge.noqeri"
+
+// Static .noeql Schema Registry for pre-execution query validation against table/column names.
+record SchemaColumn {
+    table_name: string
+    col_name: string
+    col_type: string
+    is_pk: bool
+    is_unique: bool
+}
+
+record SchemaRegistry {
+    table_count: usize
+    tables: [string; 16]
+    col_count: usize
+    cols: [SchemaColumn; 64]
+    last_diagnostic: string
+}
+
+export function schema_registry_init(reg: *SchemaRegistry): bool {
+    if reg == null { return false }
+    reg.table_count = 0 as usize
+    reg.col_count = 0 as usize
+    reg.last_diagnostic = ""
+    return true
+}
+
+export function schema_register_table(reg: *SchemaRegistry, name: string): bool {
+    if reg == null || reg.table_count >= 16 as usize { return false }
+    let i: usize = 0 as usize
+    while i < reg.table_count {
+        if noqlx_str_eq(reg.tables[i], name) { return true }
+        i = i + 1 as usize
+    }
+    reg.tables[reg.table_count] = name
+    reg.table_count = reg.table_count + 1 as usize
+    return true
+}
+
+export function schema_register_column(reg: *SchemaRegistry, table_name: string, col_name: string, col_type: string, is_pk: bool, is_unique: bool): bool {
+    if reg == null || reg.col_count >= 64 as usize { return false }
+    if !schema_register_table(reg, table_name) { return false }
+    let idx: usize = reg.col_count
+    reg.cols[idx].table_name = table_name
+    reg.cols[idx].col_name = col_name
+    reg.cols[idx].col_type = col_type
+    reg.cols[idx].is_pk = is_pk
+    reg.cols[idx].is_unique = is_unique
+    reg.col_count = idx + 1 as usize
+    return true
+}
+
+export function schema_has_table(reg: *SchemaRegistry, name: string): bool {
+    if reg == null { return false }
+    let i: usize = 0 as usize
+    while i < reg.table_count {
+        if noqlx_str_eq(reg.tables[i], name) { return true }
+        i = i + 1 as usize
+    }
+    return false
+}
+
+export function schema_has_column(reg: *SchemaRegistry, table_name: string, col_name: string): bool {
+    if reg == null { return false }
+    let i: usize = 0 as usize
+    while i < reg.col_count {
+        if noqlx_str_eq(reg.cols[i].table_name, table_name) && noqlx_str_eq(reg.cols[i].col_name, col_name) {
+            return true
+        }
+        i = i + 1 as usize
+    }
+    return false
+}
+
+// Checks SQL placeholder count vs supplied bind count, rejects `${` interpolation,
+// and validates declared .noeql table + column names.
+export function schema_validate_query(reg: *SchemaRegistry, table_name: string, col_name: string, sql: []u8, bind_count: i32): bool {
+    if reg == null || len(sql) == 0 as usize { return false }
+    if !schema_has_table(reg, table_name) {
+        reg.last_diagnostic = "unknown .noeql table"
+        return false
+    }
+    if !noqlx_str_eq(col_name, "") && !schema_has_column(reg, table_name, col_name) {
+        reg.last_diagnostic = "unknown .noeql column on table"
+        return false
+    }
+    let found_params: i32 = 0 as i32
+    unsafe {
+        found_params = noqlx_rs_count_params(&sql[0 as usize], len(sql))
+    }
+    if found_params == -2 as i32 {
+        reg.last_diagnostic = "unsafe string interpolation (${...}) disallowed in parameterized SQL"
+        return false
+    }
+    if found_params != bind_count {
+        reg.last_diagnostic = "parameter bind count mismatch"
+        return false
+    }
+    reg.last_diagnostic = "ok"
+    return true
+}

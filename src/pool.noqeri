@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+module noqlx.pool
+
+import "./native_bridge.noqeri"
+import "./row.noqeri"
+
+record PoolOptions {
+    min_connections: u32
+    max_connections: u32
+    acquire_timeout_ms: u32
+    statement_timeout_ms: u32
+    idle_timeout_ms: u32
+    wal_mode: bool
+    foreign_keys: bool
+}
+
+record Pool {
+    handle: usize
+    driver: i32
+    uri: string
+    opts: PoolOptions
+    cancelled: bool
+    last_err: DbError
+}
+
+// Leash-tracked checked-out PoolConn; returns cleanly to pool via conn_release.
+record PoolConn {
+    handle: usize
+    pool_handle: usize
+    driver: i32
+    acquired_ms: u64
+    active: bool
+}
+
+export function pool_options_default(opts: *PoolOptions): void {
+    if opts == null { return }
+    opts.min_connections = 2 as u32
+    opts.max_connections = 16 as u32
+    opts.acquire_timeout_ms = 5000 as u32
+    opts.statement_timeout_ms = 30000 as u32
+    opts.idle_timeout_ms = 60000 as u32
+    opts.wal_mode = true
+    opts.foreign_keys = true
+}
+
+export function pool_connect(uri: string, opts: *PoolOptions, out: *Pool): bool {
+    if out == null { return false }
+    let eff: PoolOptions
+    if opts == null {
+        pool_options_default(&eff)
+    } else {
+        eff.min_connections = opts.min_connections
+        eff.max_connections = opts.max_connections
+        eff.acquire_timeout_ms = opts.acquire_timeout_ms
+        eff.statement_timeout_ms = opts.statement_timeout_ms
+        eff.idle_timeout_ms = opts.idle_timeout_ms
+        eff.wal_mode = opts.wal_mode
+        eff.foreign_keys = opts.foreign_keys
+    }
+    let wm: i32 = 0 as i32
+    let fk: i32 = 0 as i32
+    if eff.wal_mode { wm = 1 as i32 }
+    if eff.foreign_keys { fk = 1 as i32 }
+
+    db_error_none(&out.last_err)
+    let h: usize = noqlx_nat_pool_connect(
+        uri,
+        eff.min_connections,
+        eff.max_connections,
+        eff.acquire_timeout_ms,
+        eff.statement_timeout_ms,
+        eff.idle_timeout_ms,
+        wm,
+        fk
+    )
+    if h == 0 as usize {
+        out.handle = 0 as usize
+        out.driver = 0 as i32
+        db_capture_last_error(&out.last_err)
+        return false
+    }
+    out.handle = h
+    out.driver = noqlx_nat_pool_driver(h)
+    out.uri = uri
+    out.opts.min_connections = eff.min_connections
+    out.opts.max_connections = eff.max_connections
+    out.opts.acquire_timeout_ms = eff.acquire_timeout_ms
+    out.opts.statement_timeout_ms = eff.statement_timeout_ms
+    out.opts.idle_timeout_ms = eff.idle_timeout_ms
+    out.opts.wal_mode = eff.wal_mode
+    out.opts.foreign_keys = eff.foreign_keys
+    out.cancelled = false
+    return true
+}
+
+export function pool_acquire(p: *Pool, out: *PoolConn): bool {
+    if p == null || out == null || p.handle == 0 as usize || p.cancelled { return false }
+    let ch: usize = noqlx_nat_pool_acquire(p.handle)
+    if ch == 0 as usize {
+        db_capture_last_error(&p.last_err)
+        out.handle = 0 as usize
+        out.active = false
+        return false
+    }
+    out.handle = ch
+    out.pool_handle = p.handle
+    out.driver = noqlx_nat_conn_driver(ch)
+    out.acquired_ms = noqlx_zig_now_ms()
+    out.active = true
+    return true
+}
+
+export function pool_acquire_readonly(p: *Pool, out: *PoolConn): bool {
+    if p == null || out == null || p.handle == 0 as usize || p.cancelled { return false }
+    let ch: usize = noqlx_nat_pool_acquire_ro(p.handle)
+    if ch == 0 as usize {
+        db_capture_last_error(&p.last_err)
+        out.handle = 0 as usize
+        out.active = false
+        return false
+    }
+    out.handle = ch
+    out.pool_handle = p.handle
+    out.driver = noqlx_nat_conn_driver(ch)
+    out.acquired_ms = noqlx_zig_now_ms()
+    out.active = true
+    return true
+}
+
+export function pool_release(conn: *PoolConn): void {
+    if conn == null || !conn.active || conn.handle == 0 as usize { return }
+    noqlx_nat_conn_release(conn.handle)
+    conn.handle = 0 as usize
+    conn.active = false
+}
+
+export function pool_conn_deadline_expired(p: *Pool, conn: *PoolConn): bool {
+    if p == null || conn == null || !conn.active { return true }
+    let now: u64 = noqlx_zig_now_ms()
+    return noqlx_zig_deadline_expired(conn.acquired_ms, now, p.opts.statement_timeout_ms) != 0 as i32
+}
+
+export function pool_health_check(p: *Pool): bool {
+    if p == null || p.handle == 0 as usize { return false }
+    return noqlx_nat_pool_health_check(p.handle) != 0 as i32
+}
+
+export function pool_cancel_all(p: *Pool): void {
+    if p == null || p.handle == 0 as usize { return }
+    p.cancelled = true
+    noqlx_nat_pool_cancel_all(p.handle)
+}
+
+export function pool_active_conns(p: *Pool): i32 {
+    if p == null || p.handle == 0 as usize { return 0 as i32 }
+    return noqlx_nat_pool_active_conns(p.handle)
+}
+
+export function pool_idle_conns(p: *Pool): i32 {
+    if p == null || p.handle == 0 as usize { return 0 as i32 }
+    return noqlx_nat_pool_idle_conns(p.handle)
+}
+
+export function pool_total_queries(p: *Pool): u64 {
+    if p == null || p.handle == 0 as usize { return 0 as u64 }
+    return noqlx_nat_pool_total_queries(p.handle)
+}
+
+export function pool_close(p: *Pool): void {
+    if p == null || p.handle == 0 as usize { return }
+    noqlx_nat_pool_close(p.handle)
+    p.handle = 0 as usize
+    p.driver = 0 as i32
+}

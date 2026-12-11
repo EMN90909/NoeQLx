@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT
+name = noqlx
+version = "1.0.0"
+edition = "2026"
+license = "MIT"
+entry = "src/noqlx.noqeri"
+profile = library
+target = portable
+registry = "https://github.com/EMN90909/noqeri-registry"
+
+dependencies {
+    rill = "../Rill"
+    noqeri_sqlite = "../noqeri-sqlite"
+    noqeri_net = "../noqeri-net"
+    noqeri_json = "../noqeri-json"
+}
+
+native {
+    include = ["native"]
+    sources = ["native/noqlx_core.c", "native/noqlx_zig_compat.c", "native/noqlx_rs/src/noqlx_rs.rs"]
+    libs = ["sqlite3", "m", "pthread"]
+}

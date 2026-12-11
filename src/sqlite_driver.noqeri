@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT
+module noqlx.sqlite_driver
+
+import "./native_bridge.noqeri"
+import "./row.noqeri"
+
+export function sqlite_driver_id(): i32 { return 1 as i32 }
+
+export function sqlite_is_wal_uri(uri: string): bool {
+    return noqlx_zig_uri_driver(uri) == 1 as i32
+}
+
+// Escape hatch: execute SQLite PRAGMA directly on raw Sqlite connection.
+export function sqlite_pragma(conn_handle: usize, pragma_sql: string): bool {
+    if conn_handle == 0 as usize { return false }
+    if noqlx_nat_conn_driver(conn_handle) != 1 as i32 { return false }
+    return noqlx_nat_conn_exec_simple(conn_handle, pragma_sql) != 0 as i32
+}
+
+// Interrupts an active SQLite query via sqlite3_interrupt (tied to CancellationToken).
+export function sqlite_interrupt(conn_handle: usize): bool {
+    if conn_handle == 0 as usize { return false }
+    return noqlx_nat_conn_cancel(conn_handle) != 0 as i32
+}
+
+// Normalizes portable `$1..$N` placeholders to SQLite `?1..?N` in caller-supplied buffer.
+export function sqlite_normalize_placeholders(sql: []u8, out: []u8): isize {
+    if len(sql) == 0 as usize || len(out) == 0 as usize { return -1 as isize }
+    unsafe {
+        return noqlx_rs_rewrite_pg_to_sqlite(&sql[0 as usize], len(sql), &out[0 as usize], len(out))
+    }
+}

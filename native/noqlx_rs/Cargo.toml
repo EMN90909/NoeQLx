@@ -1,0 +1,16 @@
+[package]
+name = "noqlx_rs"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "noqlx_rs"
+path = "src/noqlx_rs.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+codegen-units = 1

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+package {
+    name: "noqeri/noqlx"
+    version: "1.0.0"
+    edition: "2026"
+    entry: "src/noqlx.noqeri"
+    profile: "library"
+    target: "portable"
+    license: "MIT"
+}
