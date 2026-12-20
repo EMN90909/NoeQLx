@@ -1,0 +1,30 @@
+name: NoeQLx REV Integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/rev_store.noqeri'
+      - 'src/noqlx.noqeri'
+      - 'schema/rev_journal.sql'
+      - 'tests/noqlx_rev_test.noqeri'
+      - '.github/workflows/rev.yml'
+  workflow_dispatch:
+
+jobs:
+  noeqlx-rev:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: NoeQLx
+      - uses: actions/checkout@v4
+        with:
+          repository: EMN90909/Noqeri
+          path: Noqeri
+      - name: Build Noqeri compiler
+        run: cmake -S Noqeri -B Noqeri/build -DBUILD_TESTING=OFF && cmake --build Noqeri/build --target noqeri -j4
+      - name: Check and run NoeQLx REV test
+        run: |
+          ./Noqeri/build/noqeri check NoeQLx/tests/noqlx_rev_test.noqeri
+          ./Noqeri/build/noqeri run NoeQLx/tests/noqlx_rev_test.noqeri
