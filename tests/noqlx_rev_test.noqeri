@@ -1,0 +1,31 @@
+import "../src/noqlx.noqeri"
+
+function main(): int {
+    let store: RevStore
+    if !rev_store_init(&store) { return 1 }
+
+    let trace_id: u64 = 777 as u64
+    if !rev_store_append_event(&store, trace_id, 1 as u64, 0 as u64, 10 as u64, 20 as u64, 30 as u64, 1000 as i64) { return 2 }
+    if !rev_store_append_event(&store, trace_id, 2 as u64, 1 as u64, 11 as u64, 21 as u64, 31 as u64, 2000 as i64) { return 3 }
+    if !rev_store_append_event(&store, trace_id, 3 as u64, 1 as u64, 12 as u64, 22 as u64, 32 as u64, 3000 as i64) { return 4 }
+
+    let children: usize = rev_store_count_causal_children(&store, trace_id, 1 as u64)
+    if children != (2 as usize) { return 5 }
+
+    if !rev_store_save_snapshot(&store, trace_id, 2 as u64, 99999 as u64) { return 6 }
+    let restored: u64 = 0 as u64
+    if !rev_store_restore_snapshot(&store, trace_id, 2 as u64, &restored) { return 7 }
+    if restored != (99999 as u64) { return 8 }
+
+    let evicted: usize = rev_store_apply_retention(&store, 1500 as i64)
+    if evicted != (1 as usize) { return 9 }
+
+    let redacted: usize = rev_store_redact_trace(&store, trace_id)
+    if redacted != (3 as usize) { return 10 }
+
+    print("PASS: noqlx_rev_test (store, causal query, snapshot restore, retention, redaction)")
+    return 0
+}
+
+let rc: int = main()
+if rc != 0 { print(f"FAIL: noqlx_rev_test rc={rc}") }

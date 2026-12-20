@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT
+module noqlx.rev_store
+
+record RevEventEntry {
+    trace_id: u64
+    sequence: u64
+    parent_event_id: u64
+    effect_hash: u64
+    input_hash: u64
+    result_hash: u64
+    clock_ms: i64
+    redacted: bool
+    retained: bool
+}
+
+record RevSnapshotEntry {
+    trace_id: u64
+    sequence: u64
+    state_hash: u64
+    valid: bool
+}
+
+record RevStore {
+    event_count: usize
+    snapshot_count: usize
+    events: [RevEventEntry; 64]
+    snapshots: [RevSnapshotEntry; 16]
+}
+
+export function rev_store_init(store: *RevStore): bool {
+    if store == null { return false }
+    store.event_count = 0 as usize
+    store.snapshot_count = 0 as usize
+    return true
+}
+
+export function rev_store_append_event(
+    store: *RevStore,
+    trace_id: u64,
+    sequence: u64,
+    parent_event_id: u64,
+    effect_hash: u64,
+    input_hash: u64,
+    result_hash: u64,
+    clock_ms: i64
+): bool {
+    if store == null || store.event_count >= (64 as usize) { return false }
+    let idx: usize = store.event_count
+    store.events[idx].trace_id = trace_id
+    store.events[idx].sequence = sequence
+    store.events[idx].parent_event_id = parent_event_id
+    store.events[idx].effect_hash = effect_hash
+    store.events[idx].input_hash = input_hash
+    store.events[idx].result_hash = result_hash
+    store.events[idx].clock_ms = clock_ms
+    store.events[idx].redacted = false
+    store.events[idx].retained = true
+    store.event_count = store.event_count + (1 as usize)
+    return true
+}
+
+export function rev_store_save_snapshot(store: *RevStore, trace_id: u64, sequence: u64, state_hash: u64): bool {
+    if store == null || store.snapshot_count >= (16 as usize) { return false }
+    let idx: usize = store.snapshot_count
+    store.snapshots[idx].trace_id = trace_id
+    store.snapshots[idx].sequence = sequence
+    store.snapshots[idx].state_hash = state_hash
+    store.snapshots[idx].valid = true
+    store.snapshot_count = store.snapshot_count + (1 as usize)
+    return true
+}
+
+export function rev_store_restore_snapshot(store: *RevStore, trace_id: u64, sequence: u64, out_state_hash: *u64): bool {
+    if store == null || out_state_hash == null { return false }
+    let i: usize = 0 as usize
+    while i < store.snapshot_count {
+        if store.snapshots[i].valid && store.snapshots[i].trace_id == trace_id && store.snapshots[i].sequence == sequence {
+            *out_state_hash = store.snapshots[i].state_hash
+            return true
+        }
+        i = i + (1 as usize)
+    }
+    return false
+}
+
+export function rev_store_count_causal_children(store: *RevStore, trace_id: u64, parent_event_id: u64): usize {
+    if store == null { return 0 as usize }
+    let count: usize = 0 as usize
+    let i: usize = 0 as usize
+    while i < store.event_count {
+        if store.events[i].retained && store.events[i].trace_id == trace_id && store.events[i].parent_event_id == parent_event_id {
+            count = count + (1 as usize)
+        }
+        i = i + (1 as usize)
+    }
+    return count
+}
+
+export function rev_store_redact_trace(store: *RevStore, trace_id: u64): usize {
+    if store == null { return 0 as usize }
+    let count: usize = 0 as usize
+    let i: usize = 0 as usize
+    while i < store.event_count {
+        if store.events[i].trace_id == trace_id {
+            store.events[i].redacted = true
+            store.events[i].input_hash = 0 as u64
+            store.events[i].result_hash = 0 as u64
+            count = count + (1 as usize)
+        }
+        i = i + (1 as usize)
+    }
+    return count
+}
+
+export function rev_store_apply_retention(store: *RevStore, min_clock_ms: i64): usize {
+    if store == null { return 0 as usize }
+    let evicted: usize = 0 as usize
+    let i: usize = 0 as usize
+    while i < store.event_count {
+        if store.events[i].retained && store.events[i].clock_ms < min_clock_ms {
+            store.events[i].retained = false
+            evicted = evicted + (1 as usize)
+        }
+        i = i + (1 as usize)
+    }
+    return evicted
+}

@@ -8,6 +8,7 @@ import "./pg_driver.noqeri"
 import "./tx.noqeri"
 import "./pool.noqeri"
 import "./schema_check.noqeri"
+import "./rev_store.noqeri"
 
 record Query {
     handle: usize
