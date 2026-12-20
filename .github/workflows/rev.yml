@@ -24,7 +24,11 @@ jobs:
           path: Noqeri
       - name: Build Noqeri compiler
         run: cmake -S Noqeri -B Noqeri/build -DBUILD_TESTING=OFF && cmake --build Noqeri/build --target noqeri -j4
-      - name: Check and run NoeQLx REV test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14'
+      - name: Check and run NoeQLx REV tests
         run: |
           ./Noqeri/build/noqeri check NoeQLx/tests/noqlx_rev_test.noqeri
           ./Noqeri/build/noqeri run NoeQLx/tests/noqlx_rev_test.noqeri
+          node --experimental-sqlite NoeQLx/tests/noqlx_rev_sqlite_retention.mjs
